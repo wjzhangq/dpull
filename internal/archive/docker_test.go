@@ -1,7 +1,13 @@
 package archive
 
 import (
+	"archive/tar"
+	"io"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/wjzhangq/dpull/internal/registry"
 )
 
 func TestNormalizeRepoTag(t *testing.T) {
@@ -116,5 +122,56 @@ func TestGenerateOutputPath(t *testing.T) {
 					tt.canonical, tt.platform, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestAssembleTarFuncCallsAfterLayerInOrder(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	cfg := write("config", "{}")
+	paths := []string{write("a", "layer a"), write("b", "layer b")}
+	manifest := &registry.Manifest{
+		Config: registry.Descriptor{Digest: "sha256:cfg"},
+		Layers: []registry.Descriptor{{Digest: "sha256:a"}, {Digest: "sha256:b"}},
+	}
+	var seen []int
+	out := filepath.Join(dir, "out.tar")
+	err := AssembleTarFunc(manifest, cfg, paths, "example.com/x:1", out, func(i int) error {
+		seen = append(seen, i)
+		// The tar has copied the layer, so its source can go.
+		return os.Remove(paths[i])
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 2 || seen[0] != 0 || seen[1] != 1 {
+		t.Fatalf("afterLayer calls = %v", seen)
+	}
+
+	f, err := os.Open(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	tr := tar.NewReader(f)
+	var names []string
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, hdr.Name)
+	}
+	if len(names) != 4 {
+		t.Fatalf("tar entries = %v", names)
 	}
 }

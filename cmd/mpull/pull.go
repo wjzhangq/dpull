@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
+	"github.com/wjzhangq/dpull/internal/diskspace"
 	"github.com/wjzhangq/dpull/internal/model"
 )
 
@@ -41,6 +42,10 @@ func makeOptions(ref string) (model.PullOptions, error) {
 	if err != nil {
 		return model.PullOptions{}, err
 	}
+	maxSize, err := diskspace.ParseSize(cacheMaxSize)
+	if err != nil {
+		return model.PullOptions{}, fmt.Errorf("--cache-max-size: %w", err)
+	}
 	kind := parsed.Kind
 	if mirrorName != "" {
 		switch mirrorName {
@@ -67,5 +72,7 @@ func makeOptions(ref string) (model.PullOptions, error) {
 		Progress:       progressMode,
 		Force:          force,
 		CheckIntegrity: checkIntegrity,
+		NoSpaceCheck:   noSpaceCheck,
+		CacheMaxSize:   maxSize,
 	}, nil
 }

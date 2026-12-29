@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/wjzhangq/dpull/internal/diskspace"
 )
 
 // URLResolver provides fresh download URLs (handles presigned URL expiry)
@@ -85,7 +87,7 @@ func (d *PieceDownloader) DownloadPiece(ctx context.Context, urlResolver URLReso
 		// Write response body
 		written, err := copyReporting(f, resp.Body, 0, onWrite)
 		if err != nil {
-			return fmt.Errorf("write piece: %w", err)
+			return fmt.Errorf("write piece: %w", noSpace(dest, err))
 		}
 
 		if written != size {
@@ -93,7 +95,7 @@ func (d *PieceDownloader) DownloadPiece(ctx context.Context, urlResolver URLReso
 		}
 		// Durability before the caller marks this piece in the bitfield.
 		if err := f.Sync(); err != nil {
-			return fmt.Errorf("sync piece: %w", err)
+			return fmt.Errorf("sync piece: %w", noSpace(dest, err))
 		}
 
 		return nil
@@ -242,16 +244,40 @@ func writePart(partPath string, resumeOffset int64, body io.Reader, expectedSize
 
 	written, copyErr := copyReporting(f, body, resumeOffset, onWrite)
 	if copyErr != nil {
-		return fmt.Errorf("write: %w", copyErr)
+		return fmt.Errorf("write: %w", noSpace(partPath, copyErr))
 	}
 	totalWritten := resumeOffset + written
 	if expectedSize > 0 && totalWritten != expectedSize {
 		return fmt.Errorf("incomplete download: %d/%d bytes", totalWritten, expectedSize)
 	}
 	if syncErr := f.Sync(); syncErr != nil {
-		return fmt.Errorf("sync: %w", syncErr)
+		return fmt.Errorf("sync: %w", noSpace(partPath, syncErr))
 	}
 	return nil
+}
+
+// NoSpaceError is a blob write that ran out of disk. It is not retried:
+// the pieces already on disk stay recorded, so the same command resumes
+// once space has been freed.
+type NoSpaceError struct {
+	Path string
+	Err  error
+}
+
+func (e *NoSpaceError) Error() string {
+	return fmt.Sprintf("disk full while writing %s (%v); free some space and run the same command again to resume", e.Path, e.Err)
+}
+
+func (e *NoSpaceError) Unwrap() error { return e.Err }
+
+// Permanent stops RetryWithBackoff: the disk will not empty on its own.
+func (e *NoSpaceError) Permanent() bool { return true }
+
+func noSpace(path string, err error) error {
+	if diskspace.IsNoSpace(err) {
+		return &NoSpaceError{Path: path, Err: err}
+	}
+	return err
 }
 
 const (

@@ -87,6 +87,8 @@ func init() {
 	// Plain HTTP (for local testing)
 	rootCmd.PersistentFlags().BoolVar(&plainHTTP, "plain-http", false, "use HTTP instead of HTTPS (insecure, for testing)")
 
+	rootCmd.PersistentFlags().StringVar(&cacheMaxSize, "cache-max-size", "", "evict least recently used cache to stay under this size, e.g. 100G (default: no limit)")
+
 	// Bind flags to viper
 	viper.BindPFlag("cache_dir", rootCmd.PersistentFlags().Lookup("cache-dir"))
 	viper.BindPFlag("network.proxy", rootCmd.PersistentFlags().Lookup("proxy"))
@@ -98,6 +100,8 @@ func init() {
 	viper.BindPFlag("platform", rootCmd.PersistentFlags().Lookup("platform"))
 	viper.BindPFlag("mirror.endpoint", rootCmd.PersistentFlags().Lookup("mirror"))
 	viper.BindPFlag("mirror.path_template", rootCmd.PersistentFlags().Lookup("mirror-path"))
+	viper.BindPFlag("cache.max_size", rootCmd.PersistentFlags().Lookup("cache-max-size"))
+	viper.BindPFlag("cache.keep_after_success", rootCmd.Flags().Lookup("keep-cache"))
 
 	// Add subcommands
 	rootCmd.AddCommand(mirrorsCmd)
@@ -144,6 +148,10 @@ func initConfig() error {
 	cmd := rootCmd
 	if !cmd.PersistentFlags().Changed("cache-dir") {
 		cacheDir = viper.GetString("cache_dir")
+	}
+	cacheMaxSize = viper.GetString("cache.max_size")
+	if !cmd.Flags().Changed("keep-cache") {
+		keepCache = viper.GetBool("cache.keep_after_success")
 	}
 	if !cmd.PersistentFlags().Changed("proxy") {
 		proxy = viper.GetString("network.proxy")

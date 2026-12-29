@@ -37,6 +37,8 @@ type PullOptions struct {
 	Progress       string
 	Force          bool
 	CheckIntegrity bool
+	NoSpaceCheck   bool
+	CacheMaxSize   int64 // bytes; 0 means no limit
 	Stdout         io.Writer
 
 	endpointBase string
@@ -78,6 +80,9 @@ func Pull(ctx context.Context, opt PullOptions) error {
 	fmt.Fprintf(out, "%s @ %s\n", snap.Endpoint.ID, snap.Endpoint.Revision)
 	fmt.Fprintf(out, "%d files, %s  via %s\n", len(snap.Files), units.BytesSize(float64(totalSize(snap.Files))), snap.Endpoint.Host)
 	fmt.Fprintf(out, "Output: %s\n", snap.Output)
+	if err := guardDisk(st, task, snap.Output, opt, out); err != nil {
+		return err
+	}
 
 	hub, err := newHub(snap.Endpoint, opt.Token, opt.Proxy, opt.endpointBase)
 	if err != nil {

@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/wjzhangq/dpull/internal/archive"
 	"github.com/wjzhangq/dpull/internal/auth"
+	"github.com/wjzhangq/dpull/internal/diskspace"
 	"github.com/wjzhangq/dpull/internal/downloader"
 	"github.com/wjzhangq/dpull/internal/progress"
 	"github.com/wjzhangq/dpull/internal/ref"
@@ -83,9 +84,13 @@ func runPull(cmd *cobra.Command, args []string) error {
 		}
 		st.ReconcileTask(taskState)
 		// Check if already complete
-		if taskState.Progress() >= 1.0 && st.BlobExists(taskState.ConfigDigest) {
+		if taskState.Done() && st.BlobExists(taskState.ConfigDigest) {
 			fmt.Println("Download already complete, assembling tar...")
-			return assembleTarFromTask(taskState, st, loadName(canonical), targetPlatform)
+			lowSpace, err := guardDisk(st, taskState, tarOutputPath(loadName(canonical), targetPlatform), diskspace.OutputCopy)
+			if err != nil {
+				return err
+			}
+			return assembleTarFromTask(taskState, st, loadName(canonical), targetPlatform, lowSpace)
 		}
 		fmt.Printf("Continuing existing task %s\n", taskID)
 	} else {
@@ -147,6 +152,11 @@ func runPull(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("save task state: %w", err)
 	}
 
+	lowSpace, err := guardDisk(st, taskState, tarOutputPath(loadName(canonical), targetPlatform), diskspace.OutputCopy)
+	if err != nil {
+		return err
+	}
+
 	// Download config blob
 	configPath := st.BlobPath(manifest.Config.Digest)
 	if !st.BlobExists(manifest.Config.Digest) {
@@ -196,7 +206,7 @@ func runPull(cmd *cobra.Command, args []string) error {
 	fmt.Println("\nAll layers downloaded successfully")
 
 	// Assemble docker-archive tar
-	return assembleTarFromTask(taskState, st, loadName(canonical), targetPlatform)
+	return assembleTarFromTask(taskState, st, loadName(canonical), targetPlatform, lowSpace)
 }
 
 func loadName(canonical string) string {
@@ -371,12 +381,15 @@ func downloadLayerFrom(
 	return nil
 }
 
-func assembleTarFromTask(taskState *store.TaskState, st *store.Store, canonical, targetPlatform string) error {
-	// Determine output path
-	output := outputPath
-	if output == "" {
-		output = archive.GenerateOutputPath(canonical, targetPlatform)
+func tarOutputPath(canonical, targetPlatform string) string {
+	if outputPath != "" {
+		return outputPath
 	}
+	return archive.GenerateOutputPath(canonical, targetPlatform)
+}
+
+func assembleTarFromTask(taskState *store.TaskState, st *store.Store, canonical, targetPlatform string, lowSpace bool) error {
+	output := tarOutputPath(canonical, targetPlatform)
 
 	fmt.Printf("Assembling tar: %s\n", output)
 
@@ -408,7 +421,26 @@ func assembleTarFromTask(taskState *store.TaskState, st *store.Store, canonical,
 
 	configPath := st.BlobPath(taskState.ConfigDigest)
 
-	if err := archive.AssembleTar(manifest, configPath, layerPaths, canonical, output); err != nil {
+	var afterLayer func(int) error
+	stage := ""
+	if lowSpace {
+		var err error
+		if afterLayer, err = releaseWritten(st, taskState, order); err != nil {
+			return err
+		}
+		stage = store.StageAssembling
+	}
+	if taskState.Stage != stage {
+		if err := taskState.Mutate(st.TaskPath(taskState.TaskID), func() { taskState.Stage = stage }); err != nil {
+			return fmt.Errorf("save task state: %w", err)
+		}
+	}
+
+	if err := archive.AssembleTarFunc(manifest, configPath, layerPaths, canonical, output, afterLayer); err != nil {
+		os.Remove(output)
+		if diskspace.IsNoSpace(err) {
+			return fmt.Errorf("disk full while writing %s (%w); free some space and run the same command again, cached layers are reused", output, err)
+		}
 		return fmt.Errorf("assemble tar: %w", err)
 	}
 
