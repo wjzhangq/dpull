@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -30,6 +31,10 @@ var (
 	force          bool
 	checkIntegrity bool
 	keepCache      bool
+	localCache     bool
+	refFiles       []string
+	// localBase pins the part-file prefix; resume restores it from the task.
+	localBase string
 )
 
 func init() {
@@ -39,6 +44,8 @@ func init() {
 	rootCmd.Flags().BoolVar(&force, "force", false, "force re-download even if task exists")
 	rootCmd.Flags().BoolVar(&checkIntegrity, "check-integrity", true, "verify sha256 after download")
 	rootCmd.Flags().BoolVar(&keepCache, "keep-cache", false, "keep cached blobs after successful tar creation")
+	rootCmd.Flags().BoolVar(&localCache, "local-cache", false, "cache beside the output as NAME.part0 (config), NAME.part1.. (layers)")
+	rootCmd.Flags().StringArrayVar(&refFiles, "ref", nil, "existing image tar to copy matching layers from (repeatable)")
 }
 
 func runPull(cmd *cobra.Command, args []string) error {
@@ -63,8 +70,26 @@ func runPull(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("init store: %w", err)
 	}
 
-	// Generate task ID (hash of canonical + platform)
-	taskID := generateTaskID(canonical, targetPlatform)
+	if localCache && localBase == "" {
+		output := outputPath
+		if output == "" {
+			output = archive.GenerateOutputPath(loadName(canonical), targetPlatform)
+		}
+		abs, err := filepath.Abs(strings.TrimSuffix(output, ".tar"))
+		if err != nil {
+			return fmt.Errorf("resolve local cache path: %w", err)
+		}
+		localBase = abs
+	}
+
+	// Generate task ID (hash of canonical + platform). A local cache is a
+	// separate task per directory, so pulls in two directories do not share
+	// part files.
+	idKey := targetPlatform
+	if localBase != "" {
+		idKey += "\x00" + localBase
+	}
+	taskID := generateTaskID(canonical, idKey)
 	taskPath := st.TaskPath(taskID)
 
 	// Load or create task state
@@ -74,20 +99,34 @@ func runPull(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return fmt.Errorf("load task: %w", err)
 		}
+		resetMissingLayers(st, taskState)
 		fmt.Printf("Resuming task %s\n", taskID)
 	} else if st.TaskExists(taskID) && !force {
 		taskState, err = store.LoadTask(taskPath)
 		if err != nil {
 			return fmt.Errorf("load task: %w", err)
 		}
+		resetMissingLayers(st, taskState)
 		// Check if already complete
-		if taskState.Progress() >= 1.0 {
+		if taskState.Progress() >= 1.0 && configReady(st, taskState, taskState.ConfigPath(st), taskState.ConfigDigest) {
 			fmt.Println("Download already complete, assembling tar...")
 			return assembleTarFromTask(taskState, st, loadName(canonical), targetPlatform)
 		}
 		fmt.Printf("Continuing existing task %s\n", taskID)
 	} else {
 		taskState = store.NewTaskState(taskID, canonical, targetPlatform)
+		taskState.LocalBase = localBase
+	}
+	if taskState.LocalBase != "" {
+		fmt.Printf("Cache: %s.part*\n", taskState.LocalBase)
+	}
+
+	refs, err := archive.OpenReferences(refFiles)
+	if err != nil {
+		return err
+	}
+	if len(refFiles) > 0 {
+		fmt.Printf("Reference: %d blobs in %s\n", refs.Len(), strings.Join(refFiles, ", "))
 	}
 
 	// Setup registry client with proxy
@@ -131,14 +170,27 @@ func runPull(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("save task state: %w", err)
 	}
 
+	partSuffix := ".part"
+	if taskState.LocalBase != "" {
+		partSuffix = ""
+	}
+
 	// Download config blob
-	configPath := st.BlobPath(manifest.Config.Digest)
-	if !st.BlobExists(manifest.Config.Digest) {
+	configPath := taskState.ConfigPath(st)
+	if !configReady(st, taskState, configPath, manifest.Config.Digest) {
+		if ok, err := refs.Extract(manifest.Config.Digest, manifest.Config.Size, configPath); err != nil {
+			return fmt.Errorf("copy config from reference: %w", err)
+		} else if ok {
+			fmt.Println("Config copied from reference")
+		}
+	}
+	if !configReady(st, taskState, configPath, manifest.Config.Digest) {
 		fmt.Printf("Downloading config (%d bytes)...\n", manifest.Config.Size)
 		configResolver := registry.NewBlobURLResolver(regClient, fetchRef, manifest.Config.Digest)
 		dl := downloader.New(
 			downloader.WithHTTPClient(regClient.BlobHTTPClient()),
 			downloader.WithMaxRetries(maxRetries),
+			downloader.WithPartSuffix(partSuffix),
 		)
 		configState := &store.BlobState{
 			Digest: manifest.Config.Digest,
@@ -148,6 +200,10 @@ func runPull(cmd *cobra.Command, args []string) error {
 		if err := dl.DownloadBlob(ctx, configResolver, configPath, manifest.Config.Size, configState, nil, nil); err != nil {
 			return fmt.Errorf("download config: %w", err)
 		}
+	}
+
+	if err := copyLayersFromReference(refs, st, taskState, taskPath, manifest); err != nil {
+		return err
 	}
 
 	// Setup progress tracker
@@ -164,6 +220,7 @@ func runPull(cmd *cobra.Command, args []string) error {
 		downloader.WithConnections(conns),
 		downloader.WithMinSplitSize(minSplit),
 		downloader.WithMaxRetries(maxRetries),
+		downloader.WithPartSuffix(partSuffix),
 	)
 
 	// Download all layers. -j limits how many blobs run at once; each blob
@@ -181,6 +238,72 @@ func runPull(cmd *cobra.Command, args []string) error {
 
 	// Assemble docker-archive tar
 	return assembleTarFromTask(taskState, st, loadName(canonical), targetPlatform)
+}
+
+// configReady reports whether the config blob is on disk. In the shared cache
+// a file without .part is complete. A local part file is written in place, so
+// it is hashed instead.
+func configReady(st *store.Store, taskState *store.TaskState, path, digest string) bool {
+	if taskState.LocalBase == "" {
+		return st.BlobExists(digest)
+	}
+	ok, err := store.VerifyFile(path, digest)
+	return err == nil && ok
+}
+
+// copyLayersFromReference fills layers that a reference tar already holds.
+// It runs before the progress bars start so its messages are not interleaved.
+func copyLayersFromReference(refs *archive.References, st *store.Store, taskState *store.TaskState, taskPath string, manifest *registry.Manifest) error {
+	if refs.Len() == 0 {
+		return nil
+	}
+	copied := 0
+	for i, layer := range manifest.Layers {
+		blobState := &taskState.Blobs[i]
+		if blobState.State == "complete" && blobState.Verified {
+			continue
+		}
+		ok, err := refs.Extract(layer.Digest, layer.Size, taskState.LayerPath(st, i))
+		if err != nil {
+			return fmt.Errorf("copy layer %d from reference: %w", i+1, err)
+		}
+		if !ok {
+			continue
+		}
+		if err := taskState.Mutate(taskPath, func() {
+			blobState.State = "complete"
+			blobState.Verified = true
+			blobState.Bitfield = ""
+			blobState.PieceSize = 0
+			blobState.Pieces = 0
+		}); err != nil {
+			return fmt.Errorf("save layer %d: %w", i+1, err)
+		}
+		copied++
+		fmt.Printf("Layer %d/%d copied from reference (%d bytes)\n", i+1, len(manifest.Layers), layer.Size)
+	}
+	fmt.Printf("Reused %d of %d layers from reference\n", copied, len(manifest.Layers))
+	return nil
+}
+
+// resetMissingLayers marks a finished layer pending again when its file is
+// gone or truncated, so it is fetched instead of failing at assembly.
+func resetMissingLayers(st *store.Store, taskState *store.TaskState) {
+	for i := range taskState.Blobs {
+		blob := &taskState.Blobs[i]
+		if blob.State != "complete" {
+			continue
+		}
+		info, err := os.Stat(taskState.LayerPath(st, i))
+		if err == nil && info.Size() == blob.Size {
+			continue
+		}
+		blob.State = "pending"
+		blob.Verified = false
+		blob.Bitfield = ""
+		blob.PieceSize = 0
+		blob.Pieces = 0
+	}
 }
 
 func loadName(canonical string) string {
@@ -289,7 +412,7 @@ func downloadOneLayer(
 		}
 		fmt.Printf("Layer %d via %s failed: %v\nTrying %s\n", index+1, src.Registry, err, sources[i+1].Registry)
 		if integrityFailed(err) {
-			st.RemoveBlob(layer.Digest)
+			removeLayerFile(st, taskState, index)
 			_ = taskState.Mutate(taskPath, func() {
 				blobState.State = "pending"
 				blobState.Verified = false
@@ -330,14 +453,14 @@ func downloadLayerFrom(
 		tracker.UpdateBlob(layer.Digest, downloaded)
 	}
 
-	layerPath := st.BlobPath(layer.Digest)
+	layerPath := taskState.LayerPath(st, index)
 	urlResolver := registry.NewBlobURLResolver(regClient, fetchRef, layer.Digest)
 	if err := dl.DownloadBlob(ctx, urlResolver, layerPath, layer.Size, blobState, commit, onProgress); err != nil {
 		return fmt.Errorf("download layer %d/%d: %w", index+1, total, err)
 	}
 
 	if checkIntegrity && !blobState.Verified {
-		verified, err := st.VerifyBlob(layer.Digest)
+		verified, err := store.VerifyFile(layerPath, layer.Digest)
 		if err != nil {
 			return fmt.Errorf("verify layer %d: %w", index+1, err)
 		}
@@ -379,10 +502,10 @@ func assembleTarFromTask(taskState *store.TaskState, st *store.Store, canonical,
 			Digest: blob.Digest,
 			Size:   blob.Size,
 		}
-		layerPaths[i] = st.BlobPath(blob.Digest)
+		layerPaths[i] = taskState.LayerPath(st, i)
 	}
 
-	configPath := st.BlobPath(taskState.ConfigDigest)
+	configPath := taskState.ConfigPath(st)
 
 	if err := archive.AssembleTar(manifest, configPath, layerPaths, canonical, output); err != nil {
 		return fmt.Errorf("assemble tar: %w", err)
@@ -395,13 +518,20 @@ func assembleTarFromTask(taskState *store.TaskState, st *store.Store, canonical,
 	if !keepCache {
 		fmt.Println("Cleaning up cache...")
 		st.RemoveTask(taskState.TaskID)
-		for _, blob := range taskState.Blobs {
-			st.RemoveBlob(blob.Digest)
+		if err := taskState.RemoveBlobs(st); err != nil {
+			fmt.Fprintf(os.Stderr, "warn: %v\n", err)
 		}
-		st.RemoveBlob(taskState.ConfigDigest)
 	}
 
 	return nil
+}
+
+func removeLayerFile(st *store.Store, taskState *store.TaskState, index int) {
+	if taskState.LocalBase == "" {
+		st.RemoveBlob(taskState.Blobs[index].Digest)
+		return
+	}
+	os.Remove(taskState.LayerPath(st, index))
 }
 
 func setupRegistryClient(r *ref.Reference) *registry.Client {

@@ -24,6 +24,56 @@ type TaskState struct {
 	UpdatedAt      time.Time   `json:"updated_at"`
 	TotalSize      int64       `json:"total_size"`
 	Blobs          []BlobState `json:"blobs"`
+	// LocalBase is set when blobs live beside the output instead of in the
+	// shared cache: the config is LocalBase.part0, layer i is LocalBase.part<i+1>.
+	LocalBase string `json:"local_base,omitempty"`
+}
+
+// ConfigPath is where the config blob of this task is stored.
+func (t *TaskState) ConfigPath(st *Store) string {
+	if t.LocalBase != "" {
+		return LocalPartPath(t.LocalBase, 0)
+	}
+	return st.BlobPath(t.ConfigDigest)
+}
+
+// LayerPath is where layer i (0-based) of this task is stored.
+func (t *TaskState) LayerPath(st *Store, i int) string {
+	if t.LocalBase != "" {
+		return LocalPartPath(t.LocalBase, i+1)
+	}
+	return st.BlobPath(t.Blobs[i].Digest)
+}
+
+// RemoveBlobs deletes the config and layer files of this task.
+func (t *TaskState) RemoveBlobs(st *Store) error {
+	var first error
+	keep := func(err error) {
+		if first == nil && err != nil {
+			first = err
+		}
+	}
+	if t.LocalBase == "" {
+		for _, blob := range t.Blobs {
+			keep(st.RemoveBlob(blob.Digest))
+		}
+		if t.ConfigDigest != "" {
+			keep(st.RemoveBlob(t.ConfigDigest))
+		}
+		return first
+	}
+	for i := 0; i <= len(t.Blobs); i++ {
+		path := LocalPartPath(t.LocalBase, i)
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			keep(fmt.Errorf("remove %s: %w", path, err))
+		}
+	}
+	return first
+}
+
+// LocalPartPath is base.part<n>.
+func LocalPartPath(base string, n int) string {
+	return fmt.Sprintf("%s.part%d", base, n)
 }
 
 // MirrorInfo holds mirror configuration used for this task

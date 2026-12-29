@@ -19,6 +19,7 @@ type URLResolver interface {
 type PieceDownloader struct {
 	client     *http.Client
 	maxRetries int
+	partSuffix string
 }
 
 // NewPieceDownloader creates a piece downloader
@@ -26,6 +27,7 @@ func NewPieceDownloader(client *http.Client, maxRetries int) *PieceDownloader {
 	return &PieceDownloader{
 		client:     client,
 		maxRetries: maxRetries,
+		partSuffix: ".part",
 	}
 }
 
@@ -102,7 +104,7 @@ func (d *PieceDownloader) DownloadPiece(ctx context.Context, urlResolver URLReso
 
 // DownloadSingleConnection downloads without splitting (for small blobs or when Range not supported)
 func (d *PieceDownloader) DownloadSingleConnection(ctx context.Context, urlResolver URLResolver, dest string, expectedSize int64, onWrite func(int64)) error {
-	partPath := dest + ".part"
+	partPath := dest + d.partSuffix
 	return RetryWithBackoff(func() error {
 		resumeOffset, err := partResumeOffset(partPath, expectedSize)
 		if err != nil {
@@ -295,6 +297,9 @@ func (p *progressWriter) Write(b []byte) (int, error) {
 }
 
 func renamePart(partPath, dest string) error {
+	if partPath == dest {
+		return nil
+	}
 	if err := os.Rename(partPath, dest); err != nil {
 		return fmt.Errorf("rename: %w", err)
 	}

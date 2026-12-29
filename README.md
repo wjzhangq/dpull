@@ -99,6 +99,31 @@ dpull docker.io/lmsysorg/sglang:v0.5.15
 dpull --continue docker.io/lmsysorg/sglang:v0.5.15
 ```
 
+### 参考包：复用已有的层
+
+升级镜像时，旧版本的 tar 里往往已有大部分层。用 `--ref` 指定旧包，摘要相同的层直接从包里复制，不再下载。复制时会重新校验 sha256，对不上的层照常下载。`--ref` 可写多次。
+
+```bash
+dpull --ref sglang_v0.5.14.tar docker.io/lmsysorg/sglang:v0.5.15
+# Layer 1/40 copied from reference (31460312 bytes)
+# ...
+# Reused 37 of 40 layers from reference
+```
+
+参考包按文件名找层：`<sha256>.tar.gz`（dpull 生成的包）、`blobs/sha256/<sha256>`（OCI 归档）。`docker save` 导出的层是解压后的，摘要与仓库里的压缩层不同，匹配不上。
+
+### 缓存放在当前目录
+
+`--local-cache` 把缓存放在输出文件旁边，按 `名称.part序号` 命名：`.part0` 是 config，`.part1` 起依次是各层。中断后在同一目录重跑同一条命令即可续传，`dpull resume` 也能找到它。打包完成后这些文件会删除，`--keep-cache` 可保留。
+
+```bash
+dpull --local-cache nginx:1.27
+# 下载中：nginx_1.27.part0  nginx_1.27.part1  nginx_1.27.part2 ...
+# 完成后：nginx_1.27.tar
+```
+
+两者可以一起用：`dpull --local-cache --ref old.tar IMAGE`。
+
 ### 任务管理
 
 ```bash
@@ -240,6 +265,8 @@ dpull config show
 --force                  强制重新下载（即使任务存在）
 --check-integrity        下载后验证 sha256（默认 true）
 --keep-cache             成功创建 tar 后保留缓存的 blobs
+--local-cache            缓存放在输出文件旁，命名为 名称.part0、名称.part1 ...
+--ref string             参考包（已有的镜像 tar），摘要相同的层直接复制；可写多次
 ```
 
 ## 代理配置

@@ -17,6 +17,7 @@ type Downloader struct {
 	connections     int   // Connections per blob
 	minSplitSize    int64 // Min size to split (20MB default)
 	maxRetries      int
+	partSuffix      string
 	pieceDownloader *PieceDownloader
 }
 
@@ -31,6 +32,7 @@ func New(opts ...Option) *Downloader {
 		connections:  8,
 		minSplitSize: 20 * 1024 * 1024, // 20MB
 		maxRetries:   10,
+		partSuffix:   ".part",
 	}
 
 	for _, opt := range opts {
@@ -38,6 +40,7 @@ func New(opts ...Option) *Downloader {
 	}
 
 	d.pieceDownloader = NewPieceDownloader(d.client, d.maxRetries)
+	d.pieceDownloader.partSuffix = d.partSuffix
 	return d
 }
 
@@ -73,6 +76,14 @@ func WithMinSplitSize(size int64) Option {
 func WithMaxRetries(retries int) Option {
 	return func(d *Downloader) {
 		d.maxRetries = retries
+	}
+}
+
+// WithPartSuffix sets the suffix of the in-progress file. An empty suffix
+// writes into dest directly; the task state then decides whether it is done.
+func WithPartSuffix(suffix string) Option {
+	return func(d *Downloader) {
+		d.partSuffix = suffix
 	}
 }
 
@@ -175,7 +186,7 @@ func (d *Downloader) downloadMultiConnection(
 		}
 	}
 
-	partPath := dest + ".part"
+	partPath := dest + d.partSuffix
 	partExists, destExists, err := existingFiles(partPath, dest)
 	if err != nil {
 		return err
@@ -339,8 +350,8 @@ func preparePartFile(partPath string, size int64) error {
 }
 
 func finishBlob(partPath, dest string, blobState *store.BlobState, commit func(func()) error) error {
-	if err := os.Rename(partPath, dest); err != nil {
-		return fmt.Errorf("rename: %w", err)
+	if err := renamePart(partPath, dest); err != nil {
+		return err
 	}
 	return applyCommit(commit, func() {
 		blobState.State = "complete"
