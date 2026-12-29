@@ -163,7 +163,7 @@ func Push(ctx context.Context, tag name.Tag, src *Source, opts Options) (*Result
 	}
 
 	res := &Result{Tag: tag, Digest: digest, Layers: len(layers)}
-	res.Pushed, res.Existing, res.Mounted = obs.counts()
+	res.Pushed, res.Existing, res.Mounted = obs.finish()
 	return res, nil
 }
 

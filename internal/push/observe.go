@@ -66,18 +66,28 @@ func (o *observer) record(set map[string]bool, digest string) {
 	}
 }
 
-func (o *observer) counts() (pushed, existing, mounted int) {
+// finish runs after a successful push. A layer neither uploaded nor
+// mounted was already on the target, also when remote skipped its whole
+// image because the manifest was there and so never checked the layer.
+func (o *observer) finish() (pushed, existing, mounted int) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
+	var unseen []string
 	for d := range o.layers {
 		switch {
 		case o.pushed[d]:
 			pushed++
 		case o.mounted[d]:
 			mounted++
-		case o.existing[d]:
+		default:
+			if !o.existing[d] {
+				unseen = append(unseen, d)
+			}
 			existing++
 		}
+	}
+	o.mu.Unlock()
+	for _, d := range unseen {
+		o.tracker.CompleteBlob(d)
 	}
 	return
 }
