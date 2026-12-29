@@ -81,7 +81,7 @@ func runPull(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("load task: %w", err)
 		}
 		// Check if already complete
-		if taskState.Progress() >= 1.0 {
+		if taskState.Progress() >= 1.0 && st.BlobExists(taskState.ConfigDigest) {
 			fmt.Println("Download already complete, assembling tar...")
 			return assembleTarFromTask(taskState, st, loadName(canonical), targetPlatform)
 		}
@@ -113,18 +113,32 @@ func runPull(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("manifest digest changed since last run (use --force to restart)")
 	}
 
+	if err := cacheManifest(st, manifest); err != nil {
+		return err
+	}
+	taskState.Images = []store.ImageState{imageState(targetPlatform, manifest)}
+	taskState.IndexDigest = ""
+	if manifest.Index != nil {
+		taskState.IndexDigest = manifest.Index.Digest
+	}
+
 	// Initialize blob states if needed
 	if len(taskState.Blobs) == 0 {
-		taskState.Blobs = make([]store.BlobState, len(manifest.Layers))
+		blobs := make([]store.BlobState, len(manifest.Layers))
 		for i, layer := range manifest.Layers {
-			taskState.Blobs[i] = store.BlobState{
+			blobs[i] = store.BlobState{
 				Digest: layer.Digest,
 				Size:   layer.Size,
 				State:  "pending",
 			}
 		}
-	} else if len(taskState.Blobs) != len(manifest.Layers) {
-		return fmt.Errorf("task has %d blobs but manifest has %d layers", len(taskState.Blobs), len(manifest.Layers))
+		taskState.Blobs = store.DedupBlobs(blobs)
+	} else {
+		for _, layer := range manifest.Layers {
+			if taskState.BlobIndex(layer.Digest) < 0 {
+				return fmt.Errorf("task layers do not match the manifest (use --force to restart)")
+			}
+		}
 	}
 
 	if err := taskState.Save(taskPath); err != nil {
@@ -152,8 +166,8 @@ func runPull(cmd *cobra.Command, args []string) error {
 
 	// Setup progress tracker
 	tracker := progress.NewTracker(progressMode, manifest.TotalSize())
-	for i, layer := range manifest.Layers {
-		tracker.AddBlob(layer.Digest, layer.Size, i+1, len(manifest.Layers))
+	for i, blob := range taskState.Blobs {
+		tracker.AddBlob(blob.Digest, blob.Size, i+1, len(taskState.Blobs))
 	}
 
 	// Setup downloader with proxy-enabled client (no overall timeout: blob
@@ -168,10 +182,10 @@ func runPull(cmd *cobra.Command, args []string) error {
 
 	// Download all layers. -j limits how many blobs run at once; each blob
 	// still uses -x connections internally.
-	fmt.Printf("\nDownloading %d layers (%d total)...\n", len(manifest.Layers), manifest.TotalSize())
+	fmt.Printf("\nDownloading %d layers (%d total)...\n", len(taskState.Blobs), manifest.TotalSize())
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	if err := downloadLayers(ctx, cancel, dl, regClient, sources, st, taskState, taskPath, tracker, manifest); err != nil {
+	if err := downloadLayers(ctx, cancel, dl, regClient, sources, st, taskState, taskPath, tracker); err != nil {
 		tracker.Wait()
 		return err
 	}
@@ -212,7 +226,6 @@ func downloadLayers(
 	taskState *store.TaskState,
 	taskPath string,
 	tracker progress.Tracker,
-	manifest *registry.Manifest,
 ) error {
 	limit := jobs
 	if limit < 1 {
@@ -234,7 +247,8 @@ func downloadLayers(
 		}
 	}
 
-	for i, layer := range manifest.Layers {
+	for i, blob := range taskState.Blobs {
+		layer := registry.Descriptor{Digest: blob.Digest, Size: blob.Size}
 		wg.Add(1)
 		go func(i int, layer registry.Descriptor) {
 			defer wg.Done()
@@ -246,7 +260,7 @@ func downloadLayers(
 				defer func() { <-sem }()
 			}
 
-			if err := downloadOneLayer(ctx, dl, regClient, sources, st, taskState, taskPath, tracker, layer, i, len(manifest.Layers)); err != nil {
+			if err := downloadOneLayer(ctx, dl, regClient, sources, st, taskState, taskPath, tracker, layer, i, len(taskState.Blobs)); err != nil {
 				setErr(err)
 			}
 		}(i, layer)
@@ -370,16 +384,24 @@ func assembleTarFromTask(taskState *store.TaskState, st *store.Store, canonical,
 			Digest: taskState.ConfigDigest,
 			Size:   0, // Not needed for tar assembly
 		},
-		Layers: make([]registry.Descriptor, len(taskState.Blobs)),
+	}
+	order := make([]string, 0, len(taskState.Blobs))
+	if len(taskState.Images) > 0 {
+		order = taskState.Images[0].Layers
+	} else {
+		for _, blob := range taskState.Blobs {
+			order = append(order, blob.Digest)
+		}
 	}
 
-	layerPaths := make([]string, len(taskState.Blobs))
-	for i, blob := range taskState.Blobs {
-		manifest.Layers[i] = registry.Descriptor{
-			Digest: blob.Digest,
-			Size:   blob.Size,
+	layerPaths := make([]string, len(order))
+	for i, digest := range order {
+		var size int64
+		if j := taskState.BlobIndex(digest); j >= 0 {
+			size = taskState.Blobs[j].Size
 		}
-		layerPaths[i] = st.BlobPath(blob.Digest)
+		manifest.Layers = append(manifest.Layers, registry.Descriptor{Digest: digest, Size: size})
+		layerPaths[i] = st.BlobPath(digest)
 	}
 
 	configPath := st.BlobPath(taskState.ConfigDigest)
@@ -394,14 +416,47 @@ func assembleTarFromTask(taskState *store.TaskState, st *store.Store, canonical,
 	// Cleanup if requested
 	if !keepCache {
 		fmt.Println("Cleaning up cache...")
-		st.RemoveTask(taskState.TaskID)
-		for _, blob := range taskState.Blobs {
-			st.RemoveBlob(blob.Digest)
+		if _, err := st.ReleaseTask(taskState.TaskID); err != nil {
+			fmt.Fprintf(os.Stderr, "warn: clean up cache: %v\n", err)
 		}
-		st.RemoveBlob(taskState.ConfigDigest)
 	}
 
 	return nil
+}
+
+// cacheManifest stores the raw manifest, and the index it came from, as
+// blobs so later steps can reuse the exact bytes.
+func cacheManifest(st *store.Store, manifest *registry.Manifest) error {
+	if len(manifest.Raw) > 0 {
+		if err := st.PutBlob(manifest.Digest, manifest.Raw); err != nil {
+			return fmt.Errorf("cache manifest: %w", err)
+		}
+	}
+	if idx := manifest.Index; idx != nil && len(idx.Raw) > 0 {
+		if err := st.PutBlob(idx.Digest, idx.Raw); err != nil {
+			return fmt.Errorf("cache index: %w", err)
+		}
+	}
+	return nil
+}
+
+func imageState(requested string, manifest *registry.Manifest) store.ImageState {
+	platform := requested
+	if manifest.Platform != "" {
+		platform = manifest.Platform
+	}
+	layers := make([]string, len(manifest.Layers))
+	for i, layer := range manifest.Layers {
+		layers[i] = layer.Digest
+	}
+	return store.ImageState{
+		Platform:          platform,
+		ManifestDigest:    manifest.Digest,
+		ManifestMediaType: manifest.MediaType,
+		ConfigDigest:      manifest.Config.Digest,
+		ConfigSize:        manifest.Config.Size,
+		Layers:            layers,
+	}
 }
 
 func setupRegistryClient(r *ref.Reference) *registry.Client {

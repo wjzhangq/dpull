@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 
+	"github.com/docker/go-units"
 	"github.com/spf13/cobra"
 	"github.com/wjzhangq/dpull/internal/store"
 )
@@ -68,24 +69,13 @@ func runRm(cmd *cobra.Command, args []string) error {
 			continue
 		}
 
-		// Remove cached blobs
-		for _, blob := range taskState.Blobs {
-			if err := st.RemoveBlob(blob.Digest); err != nil {
-				fmt.Fprintf(cmd.OutOrStderr(), "warn: remove blob %s: %v\n", blob.Digest, err)
-			}
-		}
-
-		// Remove config blob
-		if err := st.RemoveBlob(taskState.ConfigDigest); err != nil {
-			fmt.Fprintf(cmd.OutOrStderr(), "warn: remove config %s: %v\n", taskState.ConfigDigest, err)
-		}
-
-		// Remove task state
-		if err := st.RemoveTask(taskID); err != nil {
+		// Blobs another task still references stay in the cache.
+		freed, err := st.ReleaseTask(taskID)
+		if err != nil {
 			return fmt.Errorf("remove task %s: %w", taskID, err)
 		}
 
-		fmt.Printf("Removed task: %s (%s)\n", taskID, taskState.Canonical)
+		fmt.Printf("Removed task: %s (%s), freed %s\n", taskID, taskState.Canonical, units.HumanSize(float64(freed)))
 	}
 
 	return nil

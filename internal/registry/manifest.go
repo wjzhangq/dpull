@@ -7,79 +7,197 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"runtime"
 	"strings"
 
 	"github.com/wjzhangq/dpull/internal/ref"
 )
 
-// GetManifest fetches the manifest for an image reference.
-// ctx bounds the registry calls so a dead host can be abandoned quickly.
-func (c *Client) GetManifest(ctx context.Context, r *ref.Reference, platform string) (*Manifest, error) {
-	// Authenticate first
-	authedClient, err := c.authenticate(ctx, r.Registry, r.Repo())
-	if err != nil {
-		return nil, fmt.Errorf("authenticate: %w", err)
-	}
-
-	// Determine reference (tag or digest)
-	reference := r.Tag
-	if r.IsDigest() {
-		reference = r.Digest
-	}
-
-	// Fetch manifest
-	url := authedClient.buildURL(r.Registry, fmt.Sprintf("/v2/%s/manifests/%s", r.Repo(), reference))
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create manifest request: %w", err)
-	}
-
-	// Accept multiple media types
-	req.Header.Set("Accept", strings.Join([]string{
+var (
+	acceptAll = []string{
 		MediaTypeOCIIndex,
 		MediaTypeDockerManifestList,
 		MediaTypeOCIManifest,
 		MediaTypeDockerManifest,
-	}, ", "))
+	}
+	acceptManifest = []string{
+		MediaTypeOCIManifest,
+		MediaTypeDockerManifest,
+	}
+)
 
-	resp, err := authedClient.do(req)
+// GetManifest fetches the manifest for an image reference. When the reference
+// names an index, the entry matching platform is selected and fetched, and
+// Manifest.Index carries the index.
+// ctx bounds the registry calls so a dead host can be abandoned quickly.
+func (c *Client) GetManifest(ctx context.Context, r *ref.Reference, platform string) (*Manifest, error) {
+	authedClient, err := c.authenticate(ctx, r.Registry, r.Repo())
 	if err != nil {
-		return nil, fmt.Errorf("fetch manifest: %w", err)
+		return nil, fmt.Errorf("authenticate: %w", err)
+	}
+	idx, manifest, err := authedClient.getIndex(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	if manifest != nil {
+		return manifest, nil
+	}
+	return authedClient.getPlatformManifest(ctx, r, idx, platform)
+}
+
+// GetIndex fetches the tag or digest of r. Exactly one result is non-nil:
+// the index when r names an image index or manifest list, otherwise the
+// single-platform manifest.
+func (c *Client) GetIndex(ctx context.Context, r *ref.Reference) (*Index, *Manifest, error) {
+	authedClient, err := c.authenticate(ctx, r.Registry, r.Repo())
+	if err != nil {
+		return nil, nil, fmt.Errorf("authenticate: %w", err)
+	}
+	return authedClient.getIndex(ctx, r)
+}
+
+// GetPlatformManifest fetches the manifest of one platform listed in idx.
+// The returned manifest's Raw bytes are checked against the index digest.
+func (c *Client) GetPlatformManifest(ctx context.Context, r *ref.Reference, idx *Index, platform string) (*Manifest, error) {
+	authedClient, err := c.authenticate(ctx, r.Registry, r.Repo())
+	if err != nil {
+		return nil, fmt.Errorf("authenticate: %w", err)
+	}
+	return authedClient.getPlatformManifest(ctx, r, idx, platform)
+}
+
+func (c *Client) getIndex(ctx context.Context, r *ref.Reference) (*Index, *Manifest, error) {
+	reference := r.Tag
+	if r.IsDigest() {
+		reference = r.Digest
+	}
+	body, contentType, err := c.fetchManifest(ctx, r, reference, acceptAll, "fetch manifest")
+	if err != nil {
+		return nil, nil, err
+	}
+	digest := sha256Digest(body)
+	if isIndex(contentType, body) {
+		idx, err := parseIndex(body, contentType)
+		if err != nil {
+			return nil, nil, err
+		}
+		idx.Digest = digest
+		return idx, nil, nil
+	}
+	manifest, err := parseManifest(body, contentType)
+	if err != nil {
+		return nil, nil, err
+	}
+	manifest.Digest = digest
+	return nil, manifest, nil
+}
+
+func (c *Client) getPlatformManifest(ctx context.Context, r *ref.Reference, idx *Index, platform string) (*Manifest, error) {
+	entry, err := idx.Select(platform)
+	if err != nil {
+		return nil, err
+	}
+	body, contentType, err := c.fetchManifest(ctx, r, entry.Digest, acceptManifest, "fetch platform manifest")
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(entry.Digest, "sha256:") && sha256Digest(body) != entry.Digest {
+		return nil, fmt.Errorf("platform manifest digest mismatch: want %s, got %s", entry.Digest, sha256Digest(body))
+	}
+	if contentType == "" {
+		contentType = entry.MediaType
+	}
+	manifest, err := parseManifest(body, contentType)
+	if err != nil {
+		return nil, fmt.Errorf("parse platform manifest: %w", err)
+	}
+	manifest.Digest = entry.Digest
+	manifest.Platform = entry.Platform
+	manifest.Available = idx.Platforms()
+	manifest.Index = idx
+	return manifest, nil
+}
+
+// fetchManifest returns the body and the media type from Content-Type with
+// any parameters (e.g. "; charset=utf-8") removed.
+func (c *Client) fetchManifest(ctx context.Context, r *ref.Reference, reference string, accept []string, op string) ([]byte, string, error) {
+	url := c.buildURL(r.Registry, fmt.Sprintf("/v2/%s/manifests/%s", r.Repo(), reference))
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return nil, "", fmt.Errorf("create manifest request: %w", err)
+	}
+	req.Header.Set("Accept", strings.Join(accept, ", "))
+
+	resp, err := c.do(req)
+	if err != nil {
+		return nil, "", fmt.Errorf("%s: %w", op, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, &HTTPStatusError{Op: "fetch manifest", Code: resp.StatusCode, Body: string(body)}
+		return nil, "", &HTTPStatusError{Op: op, Code: resp.StatusCode, Body: string(body)}
 	}
-
-	// Read body and compute digest
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("read manifest: %w", err)
+		return nil, "", fmt.Errorf("read manifest: %w", err)
 	}
+	return body, baseMediaType(resp.Header.Get("Content-Type")), nil
+}
 
-	manifestDigest := fmt.Sprintf("sha256:%x", sha256.Sum256(body))
-	// Check if it's a manifest list/index. Some registries append "; charset=utf-8".
-	if isIndex(resp.Header.Get("Content-Type"), body) {
-		return authedClient.selectPlatformManifest(ctx, r, body, platform)
+func baseMediaType(mediaType string) string {
+	if i := strings.Index(mediaType, ";"); i >= 0 {
+		mediaType = mediaType[:i]
 	}
+	return strings.TrimSpace(mediaType)
+}
 
-	// Single manifest
+func sha256Digest(data []byte) string {
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(data))
+}
+
+// parseManifest decodes a single-platform manifest and keeps its bytes.
+// MediaType prefers the body, then Content-Type, then OCI.
+func parseManifest(body []byte, contentType string) (*Manifest, error) {
 	var manifest Manifest
 	if err := json.Unmarshal(body, &manifest); err != nil {
 		return nil, fmt.Errorf("parse manifest: %w", err)
 	}
-
-	manifest.Digest = manifestDigest
+	if manifest.MediaType == "" {
+		manifest.MediaType = manifestMediaType(contentType)
+	}
+	manifest.Raw = body
 	return &manifest, nil
 }
 
-func isIndex(mediaType string, body []byte) bool {
-	if i := strings.Index(mediaType, ";"); i >= 0 {
-		mediaType = strings.TrimSpace(mediaType[:i])
+func manifestMediaType(contentType string) string {
+	switch contentType {
+	case MediaTypeOCIManifest, MediaTypeDockerManifest:
+		return contentType
 	}
+	return MediaTypeOCIManifest
+}
+
+func parseIndex(body []byte, contentType string) (*Index, error) {
+	var list ManifestList
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, fmt.Errorf("parse manifest list: %w", err)
+	}
+	mediaType := list.MediaType
+	if mediaType == "" {
+		mediaType = contentType
+	}
+	if mediaType != MediaTypeDockerManifestList {
+		mediaType = MediaTypeOCIIndex
+	}
+	return &Index{
+		MediaType: mediaType,
+		Raw:       body,
+		Manifests: runnableEntries(list),
+	}, nil
+}
+
+func isIndex(mediaType string, body []byte) bool {
+	mediaType = baseMediaType(mediaType)
 	if mediaType == MediaTypeOCIIndex || mediaType == MediaTypeDockerManifestList {
 		return true
 	}
@@ -95,107 +213,23 @@ func looksLikeIndex(body []byte) bool {
 	return len(list.Manifests) > 0 && len(list.Manifests[0].Digest) > 0 && list.Manifests[0].Platform != nil
 }
 
-// selectPlatformManifest selects a platform-specific manifest from a list
-func (c *Client) selectPlatformManifest(ctx context.Context, r *ref.Reference, listBody []byte, platform string) (*Manifest, error) {
-	var list ManifestList
-	if err := json.Unmarshal(listBody, &list); err != nil {
-		return nil, fmt.Errorf("parse manifest list: %w", err)
-	}
-
-	selectedDigest, selectedName, available, err := choosePlatform(list, platform)
-	if err != nil {
-		return nil, err
-	}
-
-	// Fetch the platform-specific manifest
-	url := c.buildURL(r.Registry, fmt.Sprintf("/v2/%s/manifests/%s", r.Repo(), selectedDigest))
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create platform manifest request: %w", err)
-	}
-
-	req.Header.Set("Accept", strings.Join([]string{
-		MediaTypeOCIManifest,
-		MediaTypeDockerManifest,
-	}, ", "))
-
-	resp, err := c.do(req)
-	if err != nil {
-		return nil, fmt.Errorf("fetch platform manifest: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, &HTTPStatusError{Op: "fetch platform manifest", Code: resp.StatusCode, Body: string(body)}
-	}
-
-	var manifest Manifest
-	if err := json.NewDecoder(resp.Body).Decode(&manifest); err != nil {
-		return nil, fmt.Errorf("parse platform manifest: %w", err)
-	}
-
-	manifest.Digest = selectedDigest
-	manifest.Platform = selectedName
-	manifest.Available = available
-	return &manifest, nil
-}
-
-// choosePlatform picks the manifest whose os/arch matches platform and lists
-// the other runnable platforms in the index. Attestation entries (unknown/unknown)
-// are omitted.
-func choosePlatform(list ManifestList, platform string) (digest, selected string, available []string, err error) {
-	targetOS, targetArch := parsePlatform(platform)
+// runnableEntries lists the index entries that are images. Attestation
+// manifests (unknown/unknown) and entries without a platform are omitted.
+func runnableEntries(list ManifestList) []IndexEntry {
+	var out []IndexEntry
 	for _, m := range list.Manifests {
 		name := formatPlatform(m.Platform)
 		if name == "" {
 			continue
 		}
-		available = append(available, name)
-		if digest == "" && m.Platform.OS == targetOS && m.Platform.Architecture == targetArch {
-			digest = m.Digest
-			selected = name
-		}
+		out = append(out, IndexEntry{
+			Platform:  name,
+			Digest:    m.Digest,
+			MediaType: m.MediaType,
+			Size:      m.Size,
+		})
 	}
-	if digest == "" {
-		choices := "(none)"
-		if len(available) > 0 {
-			choices = strings.Join(available, ", ")
-		}
-		return "", "", available, fmt.Errorf("platform %s/%s is not in this image\navailable: %s\nselect one with --platform", targetOS, targetArch, choices)
-	}
-	return digest, selected, available, nil
-}
-
-// formatPlatform renders a platform as os/arch[/variant]. Empty when the
-// entry is an attestation manifest rather than a runnable image.
-func formatPlatform(p *Platform) string {
-	if p == nil || p.OS == "" || p.Architecture == "" {
-		return ""
-	}
-	if p.OS == "unknown" || p.Architecture == "unknown" {
-		return ""
-	}
-	name := p.OS + "/" + p.Architecture
-	if p.Variant != "" {
-		name += "/" + p.Variant
-	}
-	return name
-}
-
-// parsePlatform parses a platform string like "linux/arm64"
-func parsePlatform(platform string) (os, arch string) {
-	if platform == "" {
-		return runtime.GOOS, runtime.GOARCH
-	}
-
-	parts := strings.Split(platform, "/")
-	if len(parts) == 2 {
-		return parts[0], parts[1]
-	}
-
-	// Default to current platform
-	return runtime.GOOS, runtime.GOARCH
+	return out
 }
 
 // GetConfig fetches the image configuration blob
