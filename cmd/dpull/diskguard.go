@@ -41,7 +41,10 @@ func diskPlan(total, downloaded, largest int64, output string, kind diskspace.Ou
 	var out diskspace.Disk
 	same := true
 	if kind != diskspace.OutputNone {
-		outDir := filepath.Dir(output)
+		outDir, err := filepath.Abs(filepath.Dir(output))
+		if err != nil {
+			return diskspace.Plan{}, err
+		}
 		if same, err = diskspace.SameDevice(cacheDir, outDir); err != nil {
 			return diskspace.Plan{}, err
 		}
