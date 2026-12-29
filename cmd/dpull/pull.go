@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/spf13/cobra"
 	"github.com/wjzhangq/dpull/internal/archive"
 	"github.com/wjzhangq/dpull/internal/auth"
@@ -40,7 +41,7 @@ func init() {
 	rootCmd.Flags().BoolVarP(&continueFlag, "continue", "c", false, "continue interrupted download")
 	rootCmd.Flags().BoolVar(&force, "force", false, "force re-download even if task exists")
 	rootCmd.Flags().BoolVar(&checkIntegrity, "check-integrity", true, "verify sha256 after download")
-	rootCmd.Flags().BoolVar(&keepCache, "keep-cache", false, "keep cached blobs after successful tar creation")
+	rootCmd.Flags().BoolVar(&keepCache, "keep-cache", false, "keep cached blobs after the output is written or pushed")
 	rootCmd.Flags().StringVar(&outputFormat, "format", formatDocker, "output format: docker (docker load) or oci (OCI layout; a directory, or an oci-archive when -o ends in .tar)")
 	rootCmd.Flags().BoolVar(&allPlatforms, "all-platforms", false, "pull every platform of a multi-platform image (implies --format oci)")
 }
@@ -57,7 +58,11 @@ func runPull(cmd *cobra.Command, args []string) error {
 
 	sel := selectPlatforms(platform, allPlatforms)
 	targetPlatform := sel.key()
-	format, err := effectiveFormat(outputFormat, sel)
+	format, err := effectiveFormat(outputFormat, sel, !pushOnly())
+	if err != nil {
+		return err
+	}
+	pushTag, err := parsePushTarget(imageRef.Tag)
 	if err != nil {
 		return err
 	}
@@ -89,12 +94,12 @@ func runPull(cmd *cobra.Command, args []string) error {
 		}
 		st.ReconcileTask(taskState)
 		if taskReady(st, taskState, format) {
-			fmt.Println("Download already complete, writing output...")
+			fmt.Println("Download already complete")
 			lowSpace, err := guardOutput(st, taskState, loadName(canonical), targetPlatform, format)
 			if err != nil {
 				return err
 			}
-			return writeOutput(taskState, taskPath, st, loadName(canonical), targetPlatform, format, lowSpace)
+			return deliver(ctx, taskState, taskPath, st, loadName(canonical), targetPlatform, format, pushTag, lowSpace)
 		}
 		fmt.Printf("Continuing existing task %s\n", taskID)
 	} else {
@@ -209,11 +214,28 @@ func runPull(cmd *cobra.Command, args []string) error {
 	tracker.Wait()
 	fmt.Println("\nAll layers downloaded successfully")
 
-	return writeOutput(taskState, taskPath, st, loadName(canonical), targetPlatform, format, lowSpace)
+	return deliver(ctx, taskState, taskPath, st, loadName(canonical), targetPlatform, format, pushTag, lowSpace)
 }
 
-// writeOutput writes the task's images in format and then releases the
-// cache unless --keep-cache is set.
+// deliver writes the output file unless the pull only pushes, pushes when
+// --push is set, and then releases the cache unless --keep-cache is set. A
+// failed push keeps the cache, so a rerun pushes without downloading again.
+func deliver(ctx context.Context, taskState *store.TaskState, taskPath string, st *store.Store, imageName, targetPlatform, format string, pushTag name.Tag, lowSpace bool) error {
+	if !pushOnly() {
+		if err := writeOutput(taskState, taskPath, st, imageName, targetPlatform, format, lowSpace); err != nil {
+			return err
+		}
+	}
+	if pushRef != "" {
+		if err := pushFromTask(ctx, st, taskState, pushTag); err != nil {
+			return err
+		}
+	}
+	releaseCache(st, taskState)
+	return nil
+}
+
+// writeOutput writes the task's images in format.
 func writeOutput(taskState *store.TaskState, taskPath string, st *store.Store, name, targetPlatform, format string, lowSpace bool) error {
 	if taskState.Format != format {
 		if err := taskState.Mutate(taskPath, func() { taskState.Format = format }); err != nil {
@@ -228,8 +250,11 @@ func writeOutput(taskState *store.TaskState, taskPath string, st *store.Store, n
 
 // outputTarget returns where the output goes and how it uses disk: a
 // docker tar or oci-archive copies every blob, an OCI layout directory
-// hard-links them from the cache.
+// hard-links them from the cache, and a push-only pull writes nothing.
 func outputTarget(name, targetPlatform, format string) (string, diskspace.Output) {
+	if pushOnly() {
+		return "", diskspace.OutputNone
+	}
 	if format != formatOCI {
 		return tarOutputPath(name, targetPlatform), diskspace.OutputCopy
 	}
@@ -242,12 +267,20 @@ func outputTarget(name, targetPlatform, format string) (string, diskspace.Output
 
 // guardOutput runs the disk guard for the output the pull will write.
 // Low-space mode deletes layers as a docker tar is written; an oci-archive
-// cannot do that, so it fails early with a hint instead.
+// cannot do that, and neither can a pull that pushes the cached layers
+// afterwards, so those fail early with a hint instead.
 func guardOutput(st *store.Store, taskState *store.TaskState, name, targetPlatform, format string) (bool, error) {
 	output, kind := outputTarget(name, targetPlatform, format)
 	lowSpace, err := guardDisk(st, taskState, output, kind)
 	if err != nil {
 		return false, err
+	}
+	if lowSpace && pushRef != "" {
+		return false, diskspace.WithHints(
+			fmt.Errorf("not enough disk space for the cache and a full copy in %s, and --push needs the cached layers after it is written", output),
+			"drop -o              push without writing a file",
+			"--cache-dir DIR      cache on a disk with more room",
+			"--no-space-check     skip this check")
 	}
 	if lowSpace && format == formatOCI {
 		return false, diskspace.WithHints(
@@ -287,7 +320,6 @@ func assembleOCIFromTask(taskState *store.TaskState, st *store.Store, name, targ
 
 	fmt.Printf("\nSaved to: %s\n", output)
 	fmt.Printf("Inspect with: skopeo inspect --raw %s:%s\n", transport, output)
-	releaseCache(st, taskState)
 	return nil
 }
 
@@ -565,8 +597,6 @@ func assembleTarFromTask(taskState *store.TaskState, st *store.Store, canonical,
 
 	fmt.Printf("\nSaved to: %s\n", output)
 	fmt.Printf("Load with: docker load -i %s\n", output)
-
-	releaseCache(st, taskState)
 	return nil
 }
 
@@ -606,26 +636,8 @@ func imageState(requested string, manifest *registry.Manifest) store.ImageState 
 }
 
 func setupRegistryClient(r *ref.Reference) *registry.Client {
-	// Load Docker credentials
-	kc, err := auth.LoadKeychain()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "warn: load keychain: %v\n", err)
-	}
-
-	var authenticator authn.Authenticator = authn.Anonymous
-	if kc != nil {
-		if cred, ok := kc.Resolve(r.Registry); ok {
-			authenticator = authn.FromConfig(authn.AuthConfig{
-				Username: cred.Username,
-				Password: cred.Password,
-			})
-		} else if helper, ok := kc.UsesExternalHelper(r.Registry); ok {
-			fmt.Fprintf(os.Stderr, "warn: registry %s uses credential helper %q (not supported, using anonymous)\n", r.Registry, helper)
-		}
-	}
-
 	opts := []registry.Option{
-		registry.WithAuth(authenticator),
+		registry.WithAuth(registryAuth(r.Registry)),
 		registry.WithUserAgent("dpull/" + version.Version),
 	}
 
@@ -640,6 +652,27 @@ func setupRegistryClient(r *ref.Reference) *registry.Client {
 	opts = append(opts, registry.WithTimeout(60*time.Second))
 
 	return registry.NewClient(opts...)
+}
+
+// registryAuth returns the Docker config credential for host, or anonymous.
+func registryAuth(host string) authn.Authenticator {
+	kc, err := auth.LoadKeychain()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warn: load keychain: %v\n", err)
+	}
+	if kc == nil {
+		return authn.Anonymous
+	}
+	if cred, ok := kc.Resolve(host); ok {
+		return authn.FromConfig(authn.AuthConfig{
+			Username: cred.Username,
+			Password: cred.Password,
+		})
+	}
+	if helper, ok := kc.UsesExternalHelper(host); ok {
+		fmt.Fprintf(os.Stderr, "warn: registry %s uses credential helper %q (not supported, using anonymous)\n", host, helper)
+	}
+	return authn.Anonymous
 }
 
 func generateTaskID(canonical, platform string) string {

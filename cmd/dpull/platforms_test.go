@@ -53,12 +53,12 @@ func TestEffectiveFormat(t *testing.T) {
 		{"docker", selectPlatforms("", true), "oci"},
 	}
 	for _, c := range cases {
-		got, err := effectiveFormat(c.format, c.sel)
+		got, err := effectiveFormat(c.format, c.sel, false)
 		if err != nil || got != c.want {
 			t.Errorf("effectiveFormat(%q, %s) = %q, %v; want %q", c.format, c.sel.key(), got, err, c.want)
 		}
 	}
-	if _, err := effectiveFormat("tarball", single); err == nil {
+	if _, err := effectiveFormat("tarball", single, false); err == nil {
 		t.Error("unknown format accepted")
 	}
 }
