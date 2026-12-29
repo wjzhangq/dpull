@@ -46,16 +46,9 @@ func NewClient(opts ...Option) *Client {
 
 	c := &Client{
 		httpClient: &http.Client{
-			Transport: transport,
-			Timeout:   5 * time.Minute,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				// Don't follow redirects automatically for blob URLs
-				// We need to refresh expired presigned URLs
-				if len(via) >= 1 {
-					return http.ErrUseLastResponse
-				}
-				return nil
-			},
+			Transport:     transport,
+			Timeout:       5 * time.Minute,
+			CheckRedirect: followRedirect,
 		},
 		auth:      authn.Anonymous,
 		userAgent: "dpull/1.0",
@@ -140,8 +133,36 @@ func (c *Client) HTTPClient() *http.Client {
 func (c *Client) BlobHTTPClient() *http.Client {
 	return &http.Client{
 		Transport:     c.httpClient.Transport,
-		CheckRedirect: c.httpClient.CheckRedirect,
+		CheckRedirect: followRedirect,
 	}
+}
+
+// resolveHTTPClient returns redirects to the caller, so a blob's CDN
+// location can be cached and refreshed before its signature expires.
+func (c *Client) resolveHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: c.httpClient.Transport,
+		Timeout:   c.httpClient.Timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+const maxRedirects = 10
+
+// followRedirect follows registry redirects to blob storage. net/http keeps
+// the original headers, such as Range, on each hop. The registry credential
+// must not reach another host: a presigned CDN URL rejects requests that
+// carry a second form of auth, and the token must not leak to it.
+func followRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	if req.URL.Host != via[0].URL.Host {
+		req.Header.Del("Authorization")
+	}
+	return nil
 }
 
 // scheme returns the URL scheme based on plainHTTP setting

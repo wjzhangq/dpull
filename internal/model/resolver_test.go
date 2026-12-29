@@ -3,9 +3,11 @@ package model
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -73,7 +75,53 @@ func TestResolverRefreshesSoonToExpireURL(t *testing.T) {
 	}
 }
 
-func TestResolverRejectsHubRedirect(t *testing.T) {
+func TestResolverFollowsSameHostHubRedirect(t *testing.T) {
+	const cachePath = "/api/resolve-cache/models/acme/tiny/abc123/config.json"
+	var cacheAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == cachePath {
+			cacheAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("Content-Range", "bytes 0-0/2")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("{"))
+			return
+		}
+		w.Header().Set("Location", cachePath+"?%2Facme%2Ftiny%2Fresolve%2Fmain%2Fconfig.json=")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	source := strings.Replace(srv.URL, "127.0.0.1", HostHuggingFace, 1)
+	dialer := &net.Dialer{}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, srv.Listener.Addr().String())
+		},
+	}
+
+	resolver := &RedirectResolver{
+		source:  source + "/acme/tiny/resolve/main/config.json",
+		token:   "secret",
+		resolve: newResolveClient(transport),
+	}
+	got, err := resolver.Get(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(got, source+cachePath+"?") {
+		t.Fatalf("resolved %q, want the resolve-cache URL", got)
+	}
+	if cacheAuth != "Bearer secret" {
+		t.Fatalf("resolve-cache request Authorization = %q", cacheAuth)
+	}
+	req, _ := http.NewRequest(http.MethodGet, got, nil)
+	resolver.Decorate(req)
+	if h := req.Header.Get("Authorization"); h != "Bearer secret" {
+		t.Fatalf("download request Authorization = %q", h)
+	}
+}
+
+func TestResolverRejectsHubRedirectFromMirror(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Location", "https://huggingface.co/gpt2/resolve/main/config.json")
 		w.WriteHeader(http.StatusPermanentRedirect)
