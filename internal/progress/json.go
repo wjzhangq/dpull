@@ -12,14 +12,16 @@ import (
 type JSONTracker struct {
 	mu        sync.Mutex
 	blobs     map[string]*jsonBlobProgress
-	aggregate *Aggregate
+	meter     *meter
+	totalSize int64
 }
 
 type jsonBlobProgress struct {
-	digest string
-	size   int64
-	index  int
-	total  int
+	digest   string
+	size     int64
+	index    int
+	total    int
+	lastEmit time.Time
 }
 
 // JSONEvent represents a progress event
@@ -39,7 +41,8 @@ type JSONEvent struct {
 func NewJSONTracker(totalSize int64) *JSONTracker {
 	return &JSONTracker{
 		blobs:     make(map[string]*jsonBlobProgress),
-		aggregate: NewAggregate(totalSize),
+		meter:     newMeter(4 * time.Second),
+		totalSize: totalSize,
 	}
 }
 
@@ -73,6 +76,12 @@ func (t *JSONTracker) UpdateBlob(digest string, downloaded int64) {
 		return
 	}
 
+	t.meter.set(digest, downloaded, true)
+	if time.Since(blob.lastEmit) < 500*time.Millisecond {
+		return
+	}
+	blob.lastEmit = time.Now()
+
 	pct := float64(0)
 	if blob.size > 0 {
 		pct = float64(downloaded) / float64(blob.size) * 100
@@ -90,6 +99,13 @@ func (t *JSONTracker) UpdateBlob(digest string, downloaded int64) {
 
 // CompleteBlob emits a layer_complete event
 func (t *JSONTracker) CompleteBlob(digest string) {
+	t.mu.Lock()
+	size := int64(0)
+	if blob, ok := t.blobs[digest]; ok {
+		size = blob.size
+	}
+	t.meter.set(digest, size, false)
+	t.mu.Unlock()
 	t.emit(JSONEvent{
 		Timestamp: time.Now().Format(time.RFC3339),
 		Event:     "layer_complete",
@@ -114,7 +130,12 @@ func (t *JSONTracker) Wait() {
 
 // Summary emits an overall progress event
 func (t *JSONTracker) Summary() string {
-	downloaded, total, pct, _, _ := t.aggregate.Stats()
+	downloaded := t.meter.downloaded()
+	total := t.totalSize
+	pct := 0.0
+	if total > 0 {
+		pct = float64(downloaded) / float64(total) * 100
+	}
 
 	t.emit(JSONEvent{
 		Timestamp: time.Now().Format(time.RFC3339),

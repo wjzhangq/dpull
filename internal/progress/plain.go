@@ -3,15 +3,18 @@ package progress
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/docker/go-units"
 )
 
-// PlainTracker displays simple text progress
+// PlainTracker prints one overall line instead of a row per layer.
 type PlainTracker struct {
 	mu        sync.Mutex
 	blobs     map[string]*blobProgress
-	aggregate *Aggregate
+	meter     *meter
+	totalSize int64
+	lastPrint time.Time
 }
 
 type blobProgress struct {
@@ -20,17 +23,19 @@ type blobProgress struct {
 	downloaded int64
 	index      int
 	total      int
+	live       bool
 }
 
-// NewPlainTracker creates a new plain text progress tracker
+// NewPlainTracker creates a new plain text progress tracker.
 func NewPlainTracker(totalSize int64) *PlainTracker {
 	return &PlainTracker{
 		blobs:     make(map[string]*blobProgress),
-		aggregate: NewAggregate(totalSize),
+		meter:     newMeter(4 * time.Second),
+		totalSize: totalSize,
 	}
 }
 
-// AddBlob registers a blob for tracking
+// AddBlob registers a blob for tracking.
 func (t *PlainTracker) AddBlob(digest string, size int64, index, total int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -42,61 +47,49 @@ func (t *PlainTracker) AddBlob(digest string, size int64, index, total int) {
 	}
 }
 
-// UpdateBlob updates and prints progress for a blob
+// UpdateBlob refreshes the single overall line.
 func (t *PlainTracker) UpdateBlob(digest string, downloaded int64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	blob, ok := t.blobs[digest]
-	if !ok {
+	if blob, ok := t.blobs[digest]; ok {
+		blob.downloaded = downloaded
+		blob.live = true
+	}
+	t.meter.set(digest, downloaded, true)
+	if time.Since(t.lastPrint) < 200*time.Millisecond {
 		return
 	}
-
-	blob.downloaded = downloaded
-	t.aggregate.Update(downloaded)
-
-	shortDigest := ShortLabel(digest)
-
-	pct := float64(0)
-	if blob.size > 0 {
-		pct = float64(downloaded) / float64(blob.size) * 100
-	}
-
-	_, _, _, speed, _ := t.aggregate.Stats()
-	speedStr := units.HumanSize(speed) + "/s"
-
-	fmt.Printf("[%2d/%2d] %s %s/%s %.1f%% %s\n",
-		blob.index,
-		blob.total,
-		shortDigest,
-		units.HumanSize(float64(downloaded)),
-		units.HumanSize(float64(blob.size)),
-		pct,
-		speedStr,
-	)
+	t.lastPrint = time.Now()
+	t.printOverall(false)
 }
 
-// CompleteBlob prints completion message for a blob
+// CompleteBlob counts a finished blob. Cached layers are included in the
+// total without a line each; a layer transferred in this run prints once.
 func (t *PlainTracker) CompleteBlob(digest string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	blob, ok := t.blobs[digest]
-	if !ok {
+	size := int64(0)
+	live := false
+	if ok {
+		size = blob.size
+		live = blob.live
+		blob.downloaded = size
+	}
+	t.meter.set(digest, size, false)
+	if !live {
 		return
 	}
-
-	blob.downloaded = blob.size
-
-	shortDigest := ShortLabel(digest)
-
-	fmt.Printf("[%2d/%2d] %s complete (%s)\n",
+	fmt.Printf("\n[%d/%d] %s complete (%s)\n",
 		blob.index,
 		blob.total,
-		shortDigest,
-		units.HumanSize(float64(blob.size)),
+		ShortLabel(digest),
+		units.HumanSize(float64(size)),
 	)
+	t.printOverall(true)
 }
 
-// SetTotal updates the total size for a blob
+// SetTotal updates the total size for a blob.
 func (t *PlainTracker) SetTotal(digest string, total int64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -105,26 +98,42 @@ func (t *PlainTracker) SetTotal(digest string, total int64) {
 	}
 }
 
-// Wait is a no-op for plain tracker
+// Wait ends the current overall line.
 func (t *PlainTracker) Wait() {
-	// No-op for plain output
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.lastPrint.IsZero() {
+		fmt.Println()
+	}
 }
 
-// Summary returns overall progress summary
+// Summary returns overall progress summary.
 func (t *PlainTracker) Summary() string {
-	downloaded, total, pct, speed, eta := t.aggregate.Stats()
+	return t.line()
+}
 
-	speedStr := units.HumanSize(speed) + "/s"
-	etaStr := "calculating..."
-	if eta > 0 {
-		etaStr = formatDuration(eta)
+func (t *PlainTracker) printOverall(force bool) {
+	if !force && t.lastPrint.IsZero() {
+		return
 	}
+	fmt.Print("\r" + t.line())
+}
 
-	return fmt.Sprintf("Overall: %.1f%% (%s / %s) at %s, ETA %s",
+func (t *PlainTracker) line() string {
+	done := t.meter.downloaded()
+	speed := t.meter.rate()
+	pct := 0.0
+	if t.totalSize > 0 {
+		pct = float64(done) / float64(t.totalSize) * 100
+	}
+	text := fmt.Sprintf("total %5.1f%%  %s / %s  %s",
 		pct,
-		units.HumanSize(float64(downloaded)),
-		units.HumanSize(float64(total)),
-		speedStr,
-		etaStr,
+		units.HumanSize(float64(done)),
+		units.HumanSize(float64(t.totalSize)),
+		speedText(speed),
 	)
+	if eta := etaText(done, t.totalSize, speed); eta != "" {
+		text += "  ETA " + eta
+	}
+	return text
 }

@@ -94,7 +94,7 @@ func (d *Downloader) DownloadBlob(
 	}
 
 	if d.useSingleConnection(ctx, urlResolver, size, blobState) {
-		return d.downloadSingle(ctx, urlResolver, dest, size, blobState, commit)
+		return d.downloadSingle(ctx, urlResolver, dest, size, blobState, commit, onProgress)
 	}
 
 	// Multi-connection download with bitfield
@@ -131,13 +131,14 @@ func (d *Downloader) downloadSingle(
 	size int64,
 	blobState *store.BlobState,
 	commit func(func()) error,
+	onProgress func(downloaded int64),
 ) error {
 	if err := applyCommit(commit, func() {
 		blobState.State = "downloading"
 	}); err != nil {
 		return err
 	}
-	if err := d.pieceDownloader.DownloadSingleConnection(ctx, urlResolver, dest, size); err != nil {
+	if err := d.pieceDownloader.DownloadSingleConnection(ctx, urlResolver, dest, size, onProgress); err != nil {
 		return err
 	}
 	return applyCommit(commit, func() {
@@ -221,7 +222,23 @@ func (d *Downloader) downloadMultiConnection(
 		errMu    sync.Mutex
 		firstErr error
 		sem      = make(chan struct{}, connections)
+		progMu   sync.Mutex
+		covered  = store.CoveredBytes(bitfield, pieceSize, size)
+		inflight = make(map[int]int64)
 	)
+	publish := func() {
+		if onProgress == nil {
+			return
+		}
+		progMu.Lock()
+		n := covered
+		for _, v := range inflight {
+			n += v
+		}
+		progMu.Unlock()
+		onProgress(n)
+	}
+	publish()
 
 	for _, pieceIdx := range missing {
 		if err := ctx.Err(); err != nil {
@@ -246,7 +263,13 @@ func (d *Downloader) downloadMultiConnection(
 			offset := int64(idx) * pieceSize
 			currentSize := min(pieceSize, size-offset)
 
-			err := d.pieceDownloader.DownloadPiece(ctx, urlResolver, partPath, offset, currentSize)
+			onWrite := func(n int64) {
+				progMu.Lock()
+				inflight[idx] = n
+				progMu.Unlock()
+				publish()
+			}
+			err := d.pieceDownloader.DownloadPiece(ctx, urlResolver, partPath, offset, currentSize, onWrite)
 			if err != nil {
 				errMu.Lock()
 				if firstErr == nil {
@@ -270,9 +293,11 @@ func (d *Downloader) downloadMultiConnection(
 				errMu.Unlock()
 				return
 			}
-			if onProgress != nil {
-				onProgress(downloaded)
-			}
+			progMu.Lock()
+			covered = downloaded
+			delete(inflight, idx)
+			progMu.Unlock()
+			publish()
 		}(pieceIdx)
 	}
 

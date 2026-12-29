@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 )
 
 // URLResolver provides fresh download URLs (handles presigned URL expiry)
@@ -28,9 +29,10 @@ func NewPieceDownloader(client *http.Client, maxRetries int) *PieceDownloader {
 	}
 }
 
-// DownloadPiece downloads a single piece to a .part file at the given offset
-// Returns ErrURLExpired if the URL returns 403/401 (caller should refresh and retry)
-func (d *PieceDownloader) DownloadPiece(ctx context.Context, urlResolver URLResolver, dest string, offset, size int64) error {
+// DownloadPiece downloads a single piece to a .part file at the given offset.
+// onWrite reports how many bytes of this attempt are on disk so far.
+// Returns ErrURLExpired if the URL returns 403/401 (caller should refresh and retry).
+func (d *PieceDownloader) DownloadPiece(ctx context.Context, urlResolver URLResolver, dest string, offset, size int64, onWrite func(int64)) error {
 	return RetryWithBackoff(func() error {
 		// Get fresh URL (handles expiry)
 		url, err := urlResolver.Get(ctx)
@@ -81,7 +83,7 @@ func (d *PieceDownloader) DownloadPiece(ctx context.Context, urlResolver URLReso
 		}
 
 		// Write response body
-		written, err := io.Copy(f, resp.Body)
+		written, err := copyReporting(f, resp.Body, 0, onWrite)
 		if err != nil {
 			return fmt.Errorf("write piece: %w", err)
 		}
@@ -99,7 +101,7 @@ func (d *PieceDownloader) DownloadPiece(ctx context.Context, urlResolver URLReso
 }
 
 // DownloadSingleConnection downloads without splitting (for small blobs or when Range not supported)
-func (d *PieceDownloader) DownloadSingleConnection(ctx context.Context, urlResolver URLResolver, dest string, expectedSize int64) error {
+func (d *PieceDownloader) DownloadSingleConnection(ctx context.Context, urlResolver URLResolver, dest string, expectedSize int64, onWrite func(int64)) error {
 	partPath := dest + ".part"
 	return RetryWithBackoff(func() error {
 		resumeOffset, err := partResumeOffset(partPath, expectedSize)
@@ -111,6 +113,11 @@ func (d *PieceDownloader) DownloadSingleConnection(ctx context.Context, urlResol
 		// Range cannot succeed. A part that already has every byte is done.
 		if expectedSize > 0 && resumeOffset == expectedSize {
 			return renamePart(partPath, dest)
+		}
+		// Count bytes already on disk before the request, so a resume does
+		// not look like a stall and the next samples measure new data.
+		if onWrite != nil {
+			onWrite(resumeOffset)
 		}
 
 		url, err := urlResolver.Get(ctx)
@@ -156,7 +163,7 @@ func (d *PieceDownloader) DownloadSingleConnection(ctx context.Context, urlResol
 			return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
 
-		if err := writePart(partPath, resumeOffset, resp.Body, expectedSize); err != nil {
+		if err := writePart(partPath, resumeOffset, resp.Body, expectedSize, onWrite); err != nil {
 			return err
 		}
 		return renamePart(partPath, dest)
@@ -213,7 +220,7 @@ func (e *statusFailure) Permanent() bool {
 
 // writePart copies body into the part file. The handle is closed before
 // return: Windows rejects renaming a file that is still open.
-func writePart(partPath string, resumeOffset int64, body io.Reader, expectedSize int64) (err error) {
+func writePart(partPath string, resumeOffset int64, body io.Reader, expectedSize int64, onWrite func(int64)) (err error) {
 	f, err := os.OpenFile(partPath, os.O_WRONLY|os.O_CREATE, 0o644)
 	if err != nil {
 		return fmt.Errorf("open dest: %w", err)
@@ -233,7 +240,7 @@ func writePart(partPath string, resumeOffset int64, body io.Reader, expectedSize
 		return fmt.Errorf("truncate: %w", truncErr)
 	}
 
-	written, copyErr := io.Copy(f, body)
+	written, copyErr := copyReporting(f, body, resumeOffset, onWrite)
 	if copyErr != nil {
 		return fmt.Errorf("write: %w", copyErr)
 	}
@@ -245,6 +252,46 @@ func writePart(partPath string, resumeOffset int64, body io.Reader, expectedSize
 		return fmt.Errorf("sync: %w", syncErr)
 	}
 	return nil
+}
+
+const (
+	progressBytes = 256 << 10
+	progressEvery = 200 * time.Millisecond
+)
+
+// copyReporting copies src to dst. report receives base plus the bytes
+// copied so far, sampled while the body arrives rather than only at the end.
+func copyReporting(dst io.Writer, src io.Reader, base int64, report func(int64)) (int64, error) {
+	if report == nil {
+		return io.Copy(dst, src)
+	}
+	pw := &progressWriter{dst: dst, base: base, report: report, last: time.Now()}
+	n, err := io.Copy(pw, src)
+	report(base + n)
+	return n, err
+}
+
+type progressWriter struct {
+	dst      io.Writer
+	base     int64
+	n        int64
+	reported int64
+	last     time.Time
+	report   func(int64)
+}
+
+func (p *progressWriter) Write(b []byte) (int, error) {
+	n, err := p.dst.Write(b)
+	if n > 0 {
+		p.n += int64(n)
+		now := time.Now()
+		if p.n-p.reported >= progressBytes || now.Sub(p.last) >= progressEvery {
+			p.reported = p.n
+			p.last = now
+			p.report(p.base + p.n)
+		}
+	}
+	return n, err
 }
 
 func renamePart(partPath, dest string) error {

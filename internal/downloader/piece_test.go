@@ -3,6 +3,7 @@ package downloader
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,7 +31,7 @@ func TestSingleConnectionFinishesFullPartWithoutRange(t *testing.T) {
 	}
 
 	err := NewPieceDownloader(srv.Client(), 2).DownloadSingleConnection(
-		context.Background(), staticURL(srv.URL), dest, int64(len(payload)),
+		context.Background(), staticURL(srv.URL), dest, int64(len(payload)), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +54,7 @@ func TestSingleConnectionDownloadRenamesClosedFile(t *testing.T) {
 
 	dest := filepath.Join(t.TempDir(), "blob")
 	err := NewPieceDownloader(srv.Client(), 1).DownloadSingleConnection(
-		context.Background(), staticURL(srv.URL), dest, int64(len(payload)),
+		context.Background(), staticURL(srv.URL), dest, int64(len(payload)), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -76,7 +77,7 @@ func TestSingleConnectionResumesPartial(t *testing.T) {
 	}
 
 	err := NewPieceDownloader(srv.Client(), 1).DownloadSingleConnection(
-		context.Background(), staticURL(srv.URL), dest, int64(len(payload)),
+		context.Background(), staticURL(srv.URL), dest, int64(len(payload)), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -107,7 +108,7 @@ func TestSingleConnectionRestartsAfter416(t *testing.T) {
 	}
 
 	err := NewPieceDownloader(srv.Client(), 2).DownloadSingleConnection(
-		context.Background(), staticURL(srv.URL), dest, int64(len(payload)),
+		context.Background(), staticURL(srv.URL), dest, int64(len(payload)), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -133,7 +134,7 @@ func TestSingleConnectionDiscardsOversizedPart(t *testing.T) {
 	}
 
 	err := NewPieceDownloader(srv.Client(), 1).DownloadSingleConnection(
-		context.Background(), staticURL(srv.URL), dest, int64(len(payload)),
+		context.Background(), staticURL(srv.URL), dest, int64(len(payload)), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -142,6 +143,26 @@ func TestSingleConnectionDiscardsOversizedPart(t *testing.T) {
 		t.Fatalf("Range = %q, want a full download", gotRange)
 	}
 	assertFile(t, dest, payload)
+}
+
+func TestCopyReportingSamplesWhileCopying(t *testing.T) {
+	payload := bytes.Repeat([]byte("a"), 1<<20)
+	var got []int64
+	n, err := copyReporting(io.Discard, bytes.NewReader(payload), 5, func(v int64) {
+		got = append(got, v)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != int64(len(payload)) {
+		t.Fatalf("copied = %d", n)
+	}
+	if len(got) < 2 {
+		t.Fatalf("reports = %d, want samples before the copy finishes", len(got))
+	}
+	if got[len(got)-1] != int64(len(payload))+5 {
+		t.Fatalf("last report = %d", got[len(got)-1])
+	}
 }
 
 func assertFile(t *testing.T, path string, want []byte) {
