@@ -493,6 +493,8 @@ GET /v2/lmsysorg/sglang/blobs/sha256:9c2e...
 - ❌ **不能**把重定向后的 URL 存进状态文件供下次复用 → 恢复时必然 403
 - ❌ **不能**在一次长时间下载中始终使用同一个 URL → 下载 6GB 层耗时超过有效期后中途 403
 - ✅ **必须**：每个分片连接建立前，或检测到 403/401 时，重新请求 `/v2/{repo}/blobs/{digest}` 获取新的重定向地址
+- ✅ 解析时用带 `Range: bytes=0-0` 的 `GET`，**不能用 `HEAD`**：Docker Hub、quay.io 对 `HEAD` 回 `200`、对 `GET` 才回 `307/302`；public.ecr.aws 对 blob 的 `HEAD` 直接回 `401`
+- ✅ 下载分片时若仍遇到重定向则跟随（`Range` 头保留），但跳到其他主机时去掉 registry 的 `Authorization` 头
 
 实现要点：
 
@@ -527,9 +529,9 @@ func (r *BlobURLResolver) Get(ctx context.Context) (string, error) {
 并非所有 registry / CDN 都支持 Range 请求：
 
 ```
-HEAD /v2/{repo}/blobs/{digest}   （跟随重定向）
-→ Accept-Ranges: bytes  +  Content-Length: N   → 可分片
-→ 否则                                          → 退化为单连接
+GET <解析出的 blob 地址>  Range: bytes=0-0
+→ 206 Partial Content   → 可分片
+→ 200                   → 退化为单连接（立即断开，不下载整层）
 ```
 
 退化模式仍支持简单续传：`Range: bytes={已下载字节数}-`，若服务端返回 `200` 而非 `206`，说明不支持，只能从零开始。
