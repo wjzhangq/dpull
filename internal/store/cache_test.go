@@ -254,6 +254,25 @@ func TestEvictPartialOfUnfinishedTaskKept(t *testing.T) {
 	}
 }
 
+func TestReconcileTaskResetsMissingBlobs(t *testing.T) {
+	st := newTestStore(t)
+	kept := putTestBlob(t, st, "still here")
+	task := NewTaskState("r", "example.com/r", "linux/amd64")
+	task.Blobs = []BlobState{
+		{Digest: kept, Size: 10, State: "complete", Verified: true},
+		{Digest: "sha256:gone", Size: 4, State: "complete", Verified: true},
+	}
+	if !st.ReconcileTask(task) {
+		t.Fatal("expected a change")
+	}
+	if task.Blobs[0].State != "complete" || task.Blobs[1].State != "pending" || task.Blobs[1].Verified {
+		t.Fatalf("blobs = %+v", task.Blobs)
+	}
+	if st.ReconcileTask(task) {
+		t.Fatal("second pass must be a no-op")
+	}
+}
+
 func TestPutBlobRejectsWrongDigest(t *testing.T) {
 	st := newTestStore(t)
 	d := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("a")))

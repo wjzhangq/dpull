@@ -172,6 +172,23 @@ func (s *Store) Evict(need int64, protect []string) (int64, error) {
 	return freed, nil
 }
 
+// ReconcileTask marks pending every blob the task records as complete whose
+// file is no longer in the cache (evicted, or deleted by an older build's
+// cleanup), so the next run downloads it again. Model "link" entries are
+// left alone. It reports whether anything changed; the caller saves.
+func (s *Store) ReconcileTask(t *TaskState) bool {
+	changed := false
+	for i := range t.Blobs {
+		b := &t.Blobs[i]
+		if b.State != "complete" || b.Digest == "link" || s.BlobExists(b.Digest) {
+			continue
+		}
+		b.reset()
+		changed = true
+	}
+	return changed
+}
+
 func (b *BlobState) reset() {
 	b.State = "pending"
 	b.Verified = false

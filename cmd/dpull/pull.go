@@ -74,12 +74,14 @@ func runPull(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return fmt.Errorf("load task: %w", err)
 		}
+		st.ReconcileTask(taskState)
 		fmt.Printf("Resuming task %s\n", taskID)
 	} else if st.TaskExists(taskID) && !force {
 		taskState, err = store.LoadTask(taskPath)
 		if err != nil {
 			return fmt.Errorf("load task: %w", err)
 		}
+		st.ReconcileTask(taskState)
 		// Check if already complete
 		if taskState.Progress() >= 1.0 && st.BlobExists(taskState.ConfigDigest) {
 			fmt.Println("Download already complete, assembling tar...")
