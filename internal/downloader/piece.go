@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 )
 
 // URLResolver provides fresh download URLs (handles presigned URL expiry)
@@ -99,19 +100,25 @@ func (d *PieceDownloader) DownloadPiece(ctx context.Context, urlResolver URLReso
 
 // DownloadSingleConnection downloads without splitting (for small blobs or when Range not supported)
 func (d *PieceDownloader) DownloadSingleConnection(ctx context.Context, urlResolver URLResolver, dest string, expectedSize int64) error {
+	partPath := dest + ".part"
 	return RetryWithBackoff(func() error {
+		resumeOffset, err := partResumeOffset(partPath, expectedSize)
+		if err != nil {
+			return err
+		}
+		// bytes=N- does not overlap a blob of length N. Registries answer
+		// 416 invalid range: failed to overlap, and retrying the same
+		// Range cannot succeed. A part that already has every byte is done.
+		if expectedSize > 0 && resumeOffset == expectedSize {
+			return renamePart(partPath, dest)
+		}
+
 		url, err := urlResolver.Get(ctx)
 		if err != nil {
 			return fmt.Errorf("resolve URL: %w", err)
 		}
 
-		// Check if resuming
-		var resumeOffset int64
-		if info, err := os.Stat(dest + ".part"); err == nil {
-			resumeOffset = info.Size()
-		}
-
-		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
 			return fmt.Errorf("create request: %w", err)
 		}
@@ -135,6 +142,10 @@ func (d *PieceDownloader) DownloadSingleConnection(ctx context.Context, urlResol
 			return ErrRateLimited
 		}
 
+		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			return restartAfterRejectedRange(partPath, resumeOffset, resp)
+		}
+
 		// If server doesn't support range, start over
 		if resumeOffset > 0 && resp.StatusCode == http.StatusOK {
 			resumeOffset = 0
@@ -142,49 +153,105 @@ func (d *PieceDownloader) DownloadSingleConnection(ctx context.Context, urlResol
 
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-			return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, body)
+			return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
 
-		// Open file
-		flags := os.O_WRONLY | os.O_CREATE
-		f, err := os.OpenFile(dest+".part", flags, 0644)
-		if err != nil {
-			return fmt.Errorf("open dest: %w", err)
+		if err := writePart(partPath, resumeOffset, resp.Body, expectedSize); err != nil {
+			return err
 		}
-		defer f.Close()
-
-		if resumeOffset > 0 {
-			if _, err := f.Seek(resumeOffset, 0); err != nil {
-				return fmt.Errorf("seek: %w", err)
-			}
-		} else {
-			// Truncate if starting fresh
-			if err := f.Truncate(0); err != nil {
-				return fmt.Errorf("truncate: %w", err)
-			}
-		}
-
-		// Download
-		written, err := io.Copy(f, resp.Body)
-		if err != nil {
-			return fmt.Errorf("write: %w", err)
-		}
-
-		totalWritten := resumeOffset + written
-		if expectedSize > 0 && totalWritten != expectedSize {
-			return fmt.Errorf("incomplete download: %d/%d bytes", totalWritten, expectedSize)
-		}
-		if err := f.Sync(); err != nil {
-			return fmt.Errorf("sync: %w", err)
-		}
-
-		// Rename to final
-		if err := os.Rename(dest+".part", dest); err != nil {
-			return fmt.Errorf("rename: %w", err)
-		}
-
-		return nil
+		return renamePart(partPath, dest)
 	}, d.maxRetries)
+}
+
+// partResumeOffset is how many leading bytes of partPath can be kept.
+// A part longer than the blob is discarded: resuming past EOF is a 416.
+func partResumeOffset(partPath string, expectedSize int64) (int64, error) {
+	info, err := os.Stat(partPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("stat part: %w", err)
+	}
+	size := info.Size()
+	if expectedSize > 0 && size > expectedSize {
+		if err := os.Remove(partPath); err != nil && !os.IsNotExist(err) {
+			return 0, fmt.Errorf("remove oversized part: %w", err)
+		}
+		return 0, nil
+	}
+	return size, nil
+}
+
+// restartAfterRejectedRange drops a part whose Range the server refused.
+// The same request would 416 again, so the next attempt starts at byte 0.
+// A 416 with no Range is not a resume problem and is not retried.
+func restartAfterRejectedRange(partPath string, resumeOffset int64, resp *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	msg := strings.TrimSpace(string(body))
+	if resumeOffset == 0 {
+		return &statusFailure{status: resp.StatusCode, body: msg}
+	}
+	if err := os.Remove(partPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove part after 416: %w", err)
+	}
+	return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, msg)
+}
+
+type statusFailure struct {
+	status int
+	body   string
+}
+
+func (e *statusFailure) Error() string {
+	return fmt.Sprintf("unexpected status %d: %s", e.status, e.body)
+}
+
+func (e *statusFailure) Permanent() bool {
+	return e.status == http.StatusRequestedRangeNotSatisfiable
+}
+
+// writePart copies body into the part file. The handle is closed before
+// return: Windows rejects renaming a file that is still open.
+func writePart(partPath string, resumeOffset int64, body io.Reader, expectedSize int64) (err error) {
+	f, err := os.OpenFile(partPath, os.O_WRONLY|os.O_CREATE, 0o644)
+	if err != nil {
+		return fmt.Errorf("open dest: %w", err)
+	}
+	defer func() {
+		cerr := f.Close()
+		if err == nil && cerr != nil {
+			err = fmt.Errorf("close: %w", cerr)
+		}
+	}()
+
+	if resumeOffset > 0 {
+		if _, seekErr := f.Seek(resumeOffset, 0); seekErr != nil {
+			return fmt.Errorf("seek: %w", seekErr)
+		}
+	} else if truncErr := f.Truncate(0); truncErr != nil {
+		return fmt.Errorf("truncate: %w", truncErr)
+	}
+
+	written, copyErr := io.Copy(f, body)
+	if copyErr != nil {
+		return fmt.Errorf("write: %w", copyErr)
+	}
+	totalWritten := resumeOffset + written
+	if expectedSize > 0 && totalWritten != expectedSize {
+		return fmt.Errorf("incomplete download: %d/%d bytes", totalWritten, expectedSize)
+	}
+	if syncErr := f.Sync(); syncErr != nil {
+		return fmt.Errorf("sync: %w", syncErr)
+	}
+	return nil
+}
+
+func renamePart(partPath, dest string) error {
+	if err := os.Rename(partPath, dest); err != nil {
+		return fmt.Errorf("rename: %w", err)
+	}
+	return nil
 }
 
 // decorateRequest adds registry auth when the resolver is serving the blob
