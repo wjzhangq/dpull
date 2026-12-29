@@ -103,7 +103,11 @@ func (s *Store) ListTasks() ([]*TaskState, error) {
 
 // VerifyBlob checks that a blob's sha256 matches its digest
 func (s *Store) VerifyBlob(digest string) (bool, error) {
-	path := s.BlobPath(digest)
+	return VerifyFile(s.BlobPath(digest), digest)
+}
+
+// VerifyFile checks that the file at path hashes to digest.
+func VerifyFile(path, digest string) (bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return false, fmt.Errorf("open blob: %w", err)

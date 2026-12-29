@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/wjzhangq/dpull/internal/store"
 )
 
 type staticURL string
@@ -173,5 +175,43 @@ func assertFile(t *testing.T, path string, want []byte) {
 	}
 	if string(got) != string(want) {
 		t.Fatalf("file = %q, want %q", got, want)
+	}
+}
+
+func TestEmptyPartSuffixWritesInPlace(t *testing.T) {
+	payload := bytes.Repeat([]byte("0123456789"), 100)
+	var ranges []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ranges = append(ranges, r.Header.Get("Range"))
+		http.ServeContent(w, r, "blob", time.Time{}, bytes.NewReader(payload))
+	}))
+	t.Cleanup(srv.Close)
+
+	for _, minSplit := range []int64{1 << 20, 100} {
+		ranges = nil
+		dest := filepath.Join(t.TempDir(), "img.part1")
+		if err := os.WriteFile(dest, payload[:300], 0o644); err != nil {
+			t.Fatal(err)
+		}
+		d := New(
+			WithHTTPClient(srv.Client()),
+			WithConnections(4),
+			WithMinSplitSize(minSplit),
+			WithPartSuffix(""),
+		)
+		state := &store.BlobState{Size: int64(len(payload)), State: "pending"}
+		if err := d.DownloadBlob(context.Background(), staticURL(srv.URL), dest, int64(len(payload)), state, nil, nil); err != nil {
+			t.Fatalf("minSplit %d: %v", minSplit, err)
+		}
+		assertFile(t, dest, payload)
+		if state.State != "complete" {
+			t.Fatalf("minSplit %d: state = %q", minSplit, state.State)
+		}
+		if _, err := os.Stat(dest + ".part"); !os.IsNotExist(err) {
+			t.Fatalf("minSplit %d: unexpected .part file: %v", minSplit, err)
+		}
+		if minSplit > int64(len(payload)) && (len(ranges) != 1 || ranges[0] != "bytes=300-") {
+			t.Fatalf("single connection should resume in place, ranges = %q", ranges)
+		}
 	}
 }

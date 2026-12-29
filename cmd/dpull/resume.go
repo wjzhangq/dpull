@@ -61,6 +61,14 @@ func restoreTaskIdentity(taskState *store.TaskState) error {
 	if taskState.Platform != "" {
 		platform = taskState.Platform
 	}
+	if taskState.LocalBase != "" {
+		localBase = taskState.LocalBase
+		if outputPath == "" {
+			outputPath = taskState.LocalBase + ".tar"
+		}
+	} else {
+		localCache = false
+	}
 	if !rootCmd.PersistentFlags().Changed("mirror") && taskState.Mirror.Endpoint != "" {
 		mirrorHost = taskState.Mirror.Endpoint
 		// Path is already rendered. It has no template variables, so using it

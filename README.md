@@ -99,6 +99,31 @@ dpull docker.io/lmsysorg/sglang:v0.5.15
 dpull --continue docker.io/lmsysorg/sglang:v0.5.15
 ```
 
+### 参考包：复用已有的层
+
+升级镜像时，旧版本的 tar 里往往已有大部分层。用 `--ref` 指定旧包，摘要相同的层直接从包里复制，不再下载。复制时会重新校验 sha256，对不上的层照常下载。`--ref` 可写多次。
+
+```bash
+dpull --ref sglang_v0.5.14.tar docker.io/lmsysorg/sglang:v0.5.15
+# Layer 1/40 copied from reference (31460312 bytes)
+# ...
+# Reused 37 of 40 layers from reference
+```
+
+参考包按文件名找层：`<sha256>.tar.gz`（dpull 生成的包）、`blobs/sha256/<sha256>`（OCI 归档）。`docker save` 导出的层是解压后的，摘要与仓库里的压缩层不同，匹配不上。
+
+### 缓存放在当前目录
+
+默认情况下缓存放在输出文件旁边，按 `名称.part序号` 命名：`.part0` 是 config，`.part1` 起依次是各层。中断后在同一目录重跑同一条命令即可续传，`dpull resume` 也能找到它。打包完成后这些文件会删除，`--keep-cache` 可保留。
+
+```bash
+dpull nginx:1.27
+# 下载中：nginx_1.27.part0  nginx_1.27.part1  nginx_1.27.part2 ...
+# 完成后：nginx_1.27.tar
+```
+
+`--local-cache=false` 改回共享缓存目录（`--cache-dir`，默认 `~/.dpull/cache`），按摘要存放，不同镜像间可共用。
+
 ### 任务管理
 
 ```bash
@@ -217,7 +242,7 @@ dpull config show
 ### 全局选项
 
 ```
---cache-dir string       缓存目录（默认 ~/.dpull/cache）
+--cache-dir string       任务状态目录；--local-cache=false 时也存放 blobs（默认 ~/.dpull/cache）
 --config string          配置文件路径
 --proxy string           HTTP 代理 URL（覆盖环境变量）
 -j, --jobs int           最大并发下载 blob 数（默认 3）
@@ -240,6 +265,8 @@ dpull config show
 --force                  强制重新下载（即使任务存在）
 --check-integrity        下载后验证 sha256（默认 true）
 --keep-cache             成功创建 tar 后保留缓存的 blobs
+--local-cache            缓存放在输出文件旁，命名为 名称.part0、名称.part1 ...（默认 true，=false 用 --cache-dir）
+--ref string             参考包（已有的镜像 tar），摘要相同的层直接复制；可写多次
 ```
 
 ## 代理配置
@@ -401,13 +428,18 @@ auth:
 ```
 ~/.dpull/
 ├── cache/
-│   ├── blobs/
+│   ├── blobs/              # 仅 --local-cache=false 时使用
 │   │   └── sha256/
 │   │       ├── abc123...  # 完整的 blob
 │   │       └── def456.part  # 下载中的 blob
 │   └── tasks/
 │       └── <task-id>.json  # 任务状态（包含 bitfield）
 └── config.yaml  # 配置文件
+
+./                          # 默认（--local-cache）：缓存在输出文件旁
+├── nginx_1.27.part0        # config
+├── nginx_1.27.part1 ...    # 各层，下载中直接写入
+└── nginx_1.27.tar          # 完成后生成，part 文件随即删除
 ```
 
 ## 开发

@@ -68,16 +68,8 @@ func runRm(cmd *cobra.Command, args []string) error {
 			continue
 		}
 
-		// Remove cached blobs
-		for _, blob := range taskState.Blobs {
-			if err := st.RemoveBlob(blob.Digest); err != nil {
-				fmt.Fprintf(cmd.OutOrStderr(), "warn: remove blob %s: %v\n", blob.Digest, err)
-			}
-		}
-
-		// Remove config blob
-		if err := st.RemoveBlob(taskState.ConfigDigest); err != nil {
-			fmt.Fprintf(cmd.OutOrStderr(), "warn: remove config %s: %v\n", taskState.ConfigDigest, err)
+		if err := taskState.RemoveBlobs(st); err != nil {
+			fmt.Fprintf(cmd.OutOrStderr(), "warn: %v\n", err)
 		}
 
 		// Remove task state
