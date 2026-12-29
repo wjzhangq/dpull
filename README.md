@@ -114,15 +114,15 @@ dpull --ref sglang_v0.5.14.tar docker.io/lmsysorg/sglang:v0.5.15
 
 ### 缓存放在当前目录
 
-`--local-cache` 把缓存放在输出文件旁边，按 `名称.part序号` 命名：`.part0` 是 config，`.part1` 起依次是各层。中断后在同一目录重跑同一条命令即可续传，`dpull resume` 也能找到它。打包完成后这些文件会删除，`--keep-cache` 可保留。
+默认情况下缓存放在输出文件旁边，按 `名称.part序号` 命名：`.part0` 是 config，`.part1` 起依次是各层。中断后在同一目录重跑同一条命令即可续传，`dpull resume` 也能找到它。打包完成后这些文件会删除，`--keep-cache` 可保留。
 
 ```bash
-dpull --local-cache nginx:1.27
+dpull nginx:1.27
 # 下载中：nginx_1.27.part0  nginx_1.27.part1  nginx_1.27.part2 ...
 # 完成后：nginx_1.27.tar
 ```
 
-两者可以一起用：`dpull --local-cache --ref old.tar IMAGE`。
+`--local-cache=false` 改回共享缓存目录（`--cache-dir`，默认 `~/.dpull/cache`），按摘要存放，不同镜像间可共用。
 
 ### 任务管理
 
@@ -242,7 +242,7 @@ dpull config show
 ### 全局选项
 
 ```
---cache-dir string       缓存目录（默认 ~/.dpull/cache）
+--cache-dir string       任务状态目录；--local-cache=false 时也存放 blobs（默认 ~/.dpull/cache）
 --config string          配置文件路径
 --proxy string           HTTP 代理 URL（覆盖环境变量）
 -j, --jobs int           最大并发下载 blob 数（默认 3）
@@ -265,7 +265,7 @@ dpull config show
 --force                  强制重新下载（即使任务存在）
 --check-integrity        下载后验证 sha256（默认 true）
 --keep-cache             成功创建 tar 后保留缓存的 blobs
---local-cache            缓存放在输出文件旁，命名为 名称.part0、名称.part1 ...
+--local-cache            缓存放在输出文件旁，命名为 名称.part0、名称.part1 ...（默认 true，=false 用 --cache-dir）
 --ref string             参考包（已有的镜像 tar），摘要相同的层直接复制；可写多次
 ```
 
@@ -428,13 +428,18 @@ auth:
 ```
 ~/.dpull/
 ├── cache/
-│   ├── blobs/
+│   ├── blobs/              # 仅 --local-cache=false 时使用
 │   │   └── sha256/
 │   │       ├── abc123...  # 完整的 blob
 │   │       └── def456.part  # 下载中的 blob
 │   └── tasks/
 │       └── <task-id>.json  # 任务状态（包含 bitfield）
 └── config.yaml  # 配置文件
+
+./                          # 默认（--local-cache）：缓存在输出文件旁
+├── nginx_1.27.part0        # config
+├── nginx_1.27.part1 ...    # 各层，下载中直接写入
+└── nginx_1.27.tar          # 完成后生成，part 文件随即删除
 ```
 
 ## 开发

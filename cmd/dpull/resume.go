@@ -66,6 +66,8 @@ func restoreTaskIdentity(taskState *store.TaskState) error {
 		if outputPath == "" {
 			outputPath = taskState.LocalBase + ".tar"
 		}
+	} else {
+		localCache = false
 	}
 	if !rootCmd.PersistentFlags().Changed("mirror") && taskState.Mirror.Endpoint != "" {
 		mirrorHost = taskState.Mirror.Endpoint

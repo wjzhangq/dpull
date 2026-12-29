@@ -44,7 +44,7 @@ func init() {
 	rootCmd.Flags().BoolVar(&force, "force", false, "force re-download even if task exists")
 	rootCmd.Flags().BoolVar(&checkIntegrity, "check-integrity", true, "verify sha256 after download")
 	rootCmd.Flags().BoolVar(&keepCache, "keep-cache", false, "keep cached blobs after successful tar creation")
-	rootCmd.Flags().BoolVar(&localCache, "local-cache", false, "cache beside the output as NAME.part0 (config), NAME.part1.. (layers)")
+	rootCmd.Flags().BoolVar(&localCache, "local-cache", true, "cache beside the output as NAME.part0 (config), NAME.part1.. (layers); false uses --cache-dir")
 	rootCmd.Flags().StringArrayVar(&refFiles, "ref", nil, "existing image tar to copy matching layers from (repeatable)")
 }
 
