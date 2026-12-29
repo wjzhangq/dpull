@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +30,8 @@ var (
 	force          bool
 	checkIntegrity bool
 	keepCache      bool
+	outputFormat   string
+	allPlatforms   bool
 )
 
 func init() {
@@ -40,6 +41,8 @@ func init() {
 	rootCmd.Flags().BoolVar(&force, "force", false, "force re-download even if task exists")
 	rootCmd.Flags().BoolVar(&checkIntegrity, "check-integrity", true, "verify sha256 after download")
 	rootCmd.Flags().BoolVar(&keepCache, "keep-cache", false, "keep cached blobs after successful tar creation")
+	rootCmd.Flags().StringVar(&outputFormat, "format", formatDocker, "output format: docker (docker load) or oci (OCI layout; a directory, or an oci-archive when -o ends in .tar)")
+	rootCmd.Flags().BoolVar(&allPlatforms, "all-platforms", false, "pull every platform of a multi-platform image (implies --format oci)")
 }
 
 func runPull(cmd *cobra.Command, args []string) error {
@@ -52,10 +55,11 @@ func runPull(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("parse image reference: %w", err)
 	}
 
-	// Determine platform
-	targetPlatform := platform
-	if targetPlatform == "" {
-		targetPlatform = fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH)
+	sel := selectPlatforms(platform, allPlatforms)
+	targetPlatform := sel.key()
+	format, err := effectiveFormat(outputFormat, sel)
+	if err != nil {
+		return err
 	}
 
 	// Initialize store
@@ -64,7 +68,8 @@ func runPull(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("init store: %w", err)
 	}
 
-	// Generate task ID (hash of canonical + platform)
+	// Task ID hashes canonical + platform key; a single platform keeps the
+	// pre-multi-platform ID so older tasks resume.
 	taskID := generateTaskID(canonical, targetPlatform)
 	taskPath := st.TaskPath(taskID)
 
@@ -83,14 +88,13 @@ func runPull(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("load task: %w", err)
 		}
 		st.ReconcileTask(taskState)
-		// Check if already complete
-		if taskState.Done() && st.BlobExists(taskState.ConfigDigest) {
-			fmt.Println("Download already complete, assembling tar...")
-			lowSpace, err := guardDisk(st, taskState, tarOutputPath(loadName(canonical), targetPlatform), diskspace.OutputCopy)
+		if taskReady(st, taskState, format) {
+			fmt.Println("Download already complete, writing output...")
+			lowSpace, err := guardOutput(st, taskState, loadName(canonical), targetPlatform, format)
 			if err != nil {
 				return err
 			}
-			return assembleTarFromTask(taskState, st, loadName(canonical), targetPlatform, lowSpace)
+			return writeOutput(taskState, taskPath, st, loadName(canonical), targetPlatform, format, lowSpace)
 		}
 		fmt.Printf("Continuing existing task %s\n", taskID)
 	} else {
@@ -101,7 +105,7 @@ func runPull(cmd *cobra.Command, args []string) error {
 	regClient := setupRegistryClient(imageRef)
 
 	fmt.Printf("Fetching manifest for %s...\n", canonical)
-	fetchRef, manifest, sources, err := prepareFetch(ctx, regClient, imageRef, targetPlatform)
+	fetchRef, manifest, sources, err := prepareFetch(ctx, regClient, imageRef, sel.first())
 	if err != nil {
 		return err
 	}
@@ -109,40 +113,54 @@ func runPull(cmd *cobra.Command, args []string) error {
 		taskState.Mirror.Endpoint = fetchRef.Registry
 		taskState.Mirror.Path = fetchRef.Repo()
 	}
-	printPlatformChoice(targetPlatform, manifest)
+	images, err := resolveImages(ctx, regClient, fetchRef, manifest, sel)
+	if err != nil {
+		return err
+	}
+	printImagesChoice(sel, images)
 
 	// Update task state with manifest info
 	if taskState.ManifestDigest == "" {
 		taskState.ManifestDigest = manifest.Digest
 		taskState.ConfigDigest = manifest.Config.Digest
-		taskState.TotalSize = manifest.TotalSize()
-	} else if taskState.ManifestDigest != manifest.Digest && !force {
+		taskState.TotalSize = imagesTotalSize(images)
+	} else if !imagesMatchTask(taskState, images) && !force {
 		return fmt.Errorf("manifest digest changed since last run (use --force to restart)")
 	}
 
-	if err := cacheManifest(st, manifest); err != nil {
-		return err
+	taskState.Images = make([]store.ImageState, len(images))
+	for i, m := range images {
+		if err := cacheManifest(st, m); err != nil {
+			return err
+		}
+		requested := targetPlatform
+		if sel.multi() {
+			requested = ""
+		}
+		taskState.Images[i] = imageState(requested, m)
 	}
-	taskState.Images = []store.ImageState{imageState(targetPlatform, manifest)}
 	taskState.IndexDigest = ""
 	if manifest.Index != nil {
 		taskState.IndexDigest = manifest.Index.Digest
 	}
+	taskState.Format = format
 
-	// Initialize blob states if needed
-	if len(taskState.Blobs) == 0 {
-		blobs := make([]store.BlobState, len(manifest.Layers))
-		for i, layer := range manifest.Layers {
-			blobs[i] = store.BlobState{
+	// Initialize blob states if needed: the union of every image's layers.
+	var blobs []store.BlobState
+	for _, m := range images {
+		for _, layer := range m.Layers {
+			blobs = append(blobs, store.BlobState{
 				Digest: layer.Digest,
 				Size:   layer.Size,
 				State:  "pending",
-			}
+			})
 		}
+	}
+	if len(taskState.Blobs) == 0 {
 		taskState.Blobs = store.DedupBlobs(blobs)
 	} else {
-		for _, layer := range manifest.Layers {
-			if taskState.BlobIndex(layer.Digest) < 0 {
+		for _, b := range blobs {
+			if taskState.BlobIndex(b.Digest) < 0 {
 				return fmt.Errorf("task layers do not match the manifest (use --force to restart)")
 			}
 		}
@@ -152,32 +170,18 @@ func runPull(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("save task state: %w", err)
 	}
 
-	lowSpace, err := guardDisk(st, taskState, tarOutputPath(loadName(canonical), targetPlatform), diskspace.OutputCopy)
+	lowSpace, err := guardOutput(st, taskState, loadName(canonical), targetPlatform, format)
 	if err != nil {
 		return err
 	}
 
-	// Download config blob
-	configPath := st.BlobPath(manifest.Config.Digest)
-	if !st.BlobExists(manifest.Config.Digest) {
-		fmt.Printf("Downloading config (%d bytes)...\n", manifest.Config.Size)
-		configResolver := registry.NewBlobURLResolver(regClient, fetchRef, manifest.Config.Digest)
-		dl := downloader.New(
-			downloader.WithHTTPClient(regClient.BlobHTTPClient()),
-			downloader.WithMaxRetries(maxRetries),
-		)
-		configState := &store.BlobState{
-			Digest: manifest.Config.Digest,
-			Size:   manifest.Config.Size,
-			State:  "pending",
-		}
-		if err := dl.DownloadBlob(ctx, configResolver, configPath, manifest.Config.Size, configState, nil, nil); err != nil {
-			return fmt.Errorf("download config: %w", err)
-		}
+	if err := downloadConfigs(ctx, regClient, fetchRef, st, images); err != nil {
+		return err
 	}
 
 	// Setup progress tracker
-	tracker := progress.NewTracker(progressMode, manifest.TotalSize())
+	totalSize := imagesTotalSize(images)
+	tracker := progress.NewTracker(progressMode, totalSize)
 	for i, blob := range taskState.Blobs {
 		tracker.AddBlob(blob.Digest, blob.Size, i+1, len(taskState.Blobs))
 	}
@@ -194,7 +198,7 @@ func runPull(cmd *cobra.Command, args []string) error {
 
 	// Download all layers. -j limits how many blobs run at once; each blob
 	// still uses -x connections internally.
-	fmt.Printf("\nDownloading %d layers (%d total)...\n", len(taskState.Blobs), manifest.TotalSize())
+	fmt.Printf("\nDownloading %d layers (%d total)...\n", len(taskState.Blobs), totalSize)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if err := downloadLayers(ctx, cancel, dl, regClient, sources, st, taskState, taskPath, tracker); err != nil {
@@ -205,8 +209,123 @@ func runPull(cmd *cobra.Command, args []string) error {
 	tracker.Wait()
 	fmt.Println("\nAll layers downloaded successfully")
 
-	// Assemble docker-archive tar
-	return assembleTarFromTask(taskState, st, loadName(canonical), targetPlatform, lowSpace)
+	return writeOutput(taskState, taskPath, st, loadName(canonical), targetPlatform, format, lowSpace)
+}
+
+// writeOutput writes the task's images in format and then releases the
+// cache unless --keep-cache is set.
+func writeOutput(taskState *store.TaskState, taskPath string, st *store.Store, name, targetPlatform, format string, lowSpace bool) error {
+	if taskState.Format != format {
+		if err := taskState.Mutate(taskPath, func() { taskState.Format = format }); err != nil {
+			return fmt.Errorf("save task state: %w", err)
+		}
+	}
+	if format == formatOCI {
+		return assembleOCIFromTask(taskState, st, name, targetPlatform)
+	}
+	return assembleTarFromTask(taskState, st, name, targetPlatform, lowSpace)
+}
+
+// outputTarget returns where the output goes and how it uses disk: a
+// docker tar or oci-archive copies every blob, an OCI layout directory
+// hard-links them from the cache.
+func outputTarget(name, targetPlatform, format string) (string, diskspace.Output) {
+	if format != formatOCI {
+		return tarOutputPath(name, targetPlatform), diskspace.OutputCopy
+	}
+	output := ociOutputPath(name, targetPlatform)
+	if archive.IsOCIArchivePath(output) {
+		return output, diskspace.OutputCopy
+	}
+	return output, diskspace.OutputLink
+}
+
+// guardOutput runs the disk guard for the output the pull will write.
+// Low-space mode deletes layers as a docker tar is written; an oci-archive
+// cannot do that, so it fails early with a hint instead.
+func guardOutput(st *store.Store, taskState *store.TaskState, name, targetPlatform, format string) (bool, error) {
+	output, kind := outputTarget(name, targetPlatform, format)
+	lowSpace, err := guardDisk(st, taskState, output, kind)
+	if err != nil {
+		return false, err
+	}
+	if lowSpace && format == formatOCI {
+		return false, diskspace.WithHints(
+			fmt.Errorf("not enough disk space for the cache and a full copy in %s", output),
+			"-o DIR               write an OCI layout directory, which hard-links cached blobs",
+			"--cache-dir DIR      cache on a disk with more room",
+			"--no-space-check     skip this check")
+	}
+	return lowSpace, nil
+}
+
+func ociOutputPath(name, targetPlatform string) string {
+	if outputPath != "" {
+		return outputPath
+	}
+	return archive.OCIOutputPath(name, targetPlatform)
+}
+
+func assembleOCIFromTask(taskState *store.TaskState, st *store.Store, name, targetPlatform string) error {
+	output := ociOutputPath(name, targetPlatform)
+	kind, transport := "OCI layout", "oci"
+	if archive.IsOCIArchivePath(output) {
+		kind, transport = "OCI archive", "oci-archive"
+	}
+	fmt.Printf("Writing %s: %s\n", kind, output)
+
+	layout, err := ociLayoutFromTask(st, taskState, name)
+	if err != nil {
+		return err
+	}
+	if err := archive.WriteOCI(layout, output); err != nil {
+		if diskspace.IsNoSpace(err) {
+			return fmt.Errorf("disk full while writing %s (%w); free some space and run the same command again, cached layers are reused", output, err)
+		}
+		return fmt.Errorf("write %s: %w", kind, err)
+	}
+
+	fmt.Printf("\nSaved to: %s\n", output)
+	fmt.Printf("Inspect with: skopeo inspect --raw %s:%s\n", transport, output)
+	releaseCache(st, taskState)
+	return nil
+}
+
+func releaseCache(st *store.Store, taskState *store.TaskState) {
+	if keepCache {
+		return
+	}
+	fmt.Println("Cleaning up cache...")
+	if _, err := st.ReleaseTask(taskState.TaskID); err != nil {
+		fmt.Fprintf(os.Stderr, "warn: clean up cache: %v\n", err)
+	}
+}
+
+// downloadConfigs fetches every image config not yet cached.
+func downloadConfigs(ctx context.Context, regClient *registry.Client, fetchRef *ref.Reference, st *store.Store, images []*registry.Manifest) error {
+	dl := downloader.New(
+		downloader.WithHTTPClient(regClient.BlobHTTPClient()),
+		downloader.WithMaxRetries(maxRetries),
+	)
+	var missing []registry.Descriptor
+	for _, m := range images {
+		if !st.BlobExists(m.Config.Digest) {
+			missing = append(missing, m.Config)
+		}
+	}
+	if len(missing) == 1 {
+		fmt.Printf("Downloading config (%d bytes)...\n", missing[0].Size)
+	} else if len(missing) > 1 {
+		fmt.Printf("Downloading %d configs...\n", len(missing))
+	}
+	for _, cfg := range missing {
+		resolver := registry.NewBlobURLResolver(regClient, fetchRef, cfg.Digest)
+		state := &store.BlobState{Digest: cfg.Digest, Size: cfg.Size, State: "pending"}
+		if err := dl.DownloadBlob(ctx, resolver, st.BlobPath(cfg.Digest), cfg.Size, state, nil, nil); err != nil {
+			return fmt.Errorf("download config: %w", err)
+		}
+	}
+	return nil
 }
 
 func loadName(canonical string) string {
@@ -447,14 +566,7 @@ func assembleTarFromTask(taskState *store.TaskState, st *store.Store, canonical,
 	fmt.Printf("\nSaved to: %s\n", output)
 	fmt.Printf("Load with: docker load -i %s\n", output)
 
-	// Cleanup if requested
-	if !keepCache {
-		fmt.Println("Cleaning up cache...")
-		if _, err := st.ReleaseTask(taskState.TaskID); err != nil {
-			fmt.Fprintf(os.Stderr, "warn: clean up cache: %v\n", err)
-		}
-	}
-
+	releaseCache(st, taskState)
 	return nil
 }
 

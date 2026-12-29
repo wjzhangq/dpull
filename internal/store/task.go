@@ -28,7 +28,9 @@ const StageAssembling = "assembling"
 // For image tasks, Blobs is the deduplicated union of every image's layers,
 // and Images records each platform's manifest and layer order. Platform,
 // ManifestDigest and ConfigDigest mirror Images[0] so older builds can still
-// read the file. For mpull tasks, ManifestDigest is the file-list fingerprint.
+// read the file. Platform is what the pull asked for: one platform, a sorted
+// comma-separated list, or "all". For mpull tasks, ManifestDigest is the
+// file-list fingerprint.
 type TaskState struct {
 	mu             sync.Mutex   `json:"-"`
 	TaskID         string       `json:"task_id"`
@@ -39,6 +41,7 @@ type TaskState struct {
 	ConfigDigest   string       `json:"config_digest"`
 	IndexDigest    string       `json:"index_digest,omitempty"`
 	Images         []ImageState `json:"images,omitempty"`
+	Format         string       `json:"format,omitempty"` // dpull output format of the last run: docker or oci
 	Output         string       `json:"output,omitempty"`
 	Includes       []string     `json:"includes,omitempty"`
 	Excludes       []string     `json:"excludes,omitempty"`

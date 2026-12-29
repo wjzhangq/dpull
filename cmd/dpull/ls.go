@@ -42,8 +42,8 @@ func runLs(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	fmt.Printf("%-18s  %-40s  %10s  %8s  %8s  %s\n", "TASK ID", "IMAGE", "SIZE", "LAYERS", "PROGRESS", "UPDATED")
-	fmt.Println("--------------------------------------------------------------------------------------------------------")
+	fmt.Printf("%-18s  %-40s  %-16s  %-6s  %10s  %8s  %8s  %s\n", "TASK ID", "IMAGE", "PLATFORM", "FORMAT", "SIZE", "LAYERS", "PROGRESS", "UPDATED")
+	fmt.Println("----------------------------------------------------------------------------------------------------------------------------------")
 
 	for _, task := range tasks {
 		done := 0
@@ -58,9 +58,19 @@ func runLs(cmd *cobra.Command, args []string) error {
 			imageName = imageName[:37] + "..."
 		}
 
-		fmt.Printf("%-18s  %-40s  %10s  %8s  %7.1f%%  %s\n",
+		plat := platformSummary(task)
+		if len(task.Images) > 1 {
+			plat = fmt.Sprintf("%d platforms", len(task.Images))
+		}
+		if len(plat) > 16 {
+			plat = plat[:13] + "..."
+		}
+
+		fmt.Printf("%-18s  %-40s  %-16s  %-6s  %10s  %8s  %7.1f%%  %s\n",
 			task.TaskID,
 			imageName,
+			plat,
+			taskFormat(task),
 			units.HumanSize(float64(task.TotalSize)),
 			fmt.Sprintf("%d/%d", done, len(task.Blobs)),
 			task.Progress()*100,
@@ -74,7 +84,8 @@ func runLs(cmd *cobra.Command, args []string) error {
 func printTaskLayers(task *store.TaskState) {
 	fmt.Printf("Task:     %s\n", task.TaskID)
 	fmt.Printf("Image:    %s\n", task.Canonical)
-	fmt.Printf("Platform: %s\n", task.Platform)
+	fmt.Printf("Platform: %s\n", platformSummary(task))
+	fmt.Printf("Format:   %s\n", taskFormat(task))
 	if task.Mirror.Endpoint != "" {
 		fmt.Printf("Mirror:   %s\n", task.Mirror.Endpoint)
 	}
