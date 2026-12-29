@@ -13,8 +13,8 @@ import (
 	"github.com/wjzhangq/dpull/internal/store"
 )
 
-// Column is one column of a task or blob table. Width pads the cell; values
-// longer than MaxWidth are cut with "...". Right aligns the cell right.
+// Column is one column of a task or blob table. Width is the minimum width;
+// values longer than MaxWidth are cut with "...". Right aligns the cell right.
 type Column[T any] struct {
 	Header   string
 	Width    int
@@ -35,14 +35,17 @@ type Blob struct {
 	store.BlobState
 }
 
-// PrintTable writes a header, a rule and one line per row. The last column
-// is not padded.
+// PrintTable writes a header, a rule and one line per row. A column grows to
+// its widest cell. The last column is not padded.
 func PrintTable[T any](w io.Writer, rows []T, cols []Column[T]) {
+	cols = append([]Column[T](nil), cols...)
 	cells := make([][]string, len(rows))
 	for r, row := range rows {
 		cells[r] = make([]string, len(cols))
-		for c, col := range cols {
-			cells[r][c] = Truncate(col.Value(row), col.MaxWidth)
+		for c := range cols {
+			v := Truncate(cols[c].Value(row), cols[c].MaxWidth)
+			cells[r][c] = v
+			cols[c].Width = max(cols[c].Width, len(v))
 		}
 	}
 	line := func(values []string) string {

@@ -58,6 +58,22 @@ func TestPrintTableAlignsColumns(t *testing.T) {
 	}
 }
 
+func TestPrintTableGrowsToWidestCell(t *testing.T) {
+	cols := []Column[string]{
+		{Header: "N", Width: 2, Value: func(s string) string { return s }},
+		{Header: "END", Value: func(s string) string { return "x" }},
+	}
+	var buf bytes.Buffer
+	PrintTable(&buf, []string{"a", "abcd"}, cols)
+	want := "N     END\n" +
+		"---------\n" +
+		"a     x\n" +
+		"abcd  x\n"
+	if buf.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", buf.String(), want)
+	}
+}
+
 func TestPrintTasksEmpty(t *testing.T) {
 	var buf bytes.Buffer
 	PrintTasks(&buf, nil, []TaskColumn{IDColumn})
