@@ -124,24 +124,28 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Println()
 
-	// Show key settings
 	fmt.Printf("Cache directory:  %s\n", cacheDir)
-	fmt.Printf("Proxy:            %s\n", proxyOrNone(proxy))
+	fmt.Printf("Cache max size:   %s\n", orNone(cacheMaxSize, "(no limit)"))
+	fmt.Printf("Keep cache:       %t\n", keepCache)
+	fmt.Printf("Proxy:            %s\n", orNone(proxy, "(none)"))
 	fmt.Printf("Jobs:             %d\n", jobs)
 	fmt.Printf("Connections:      %d\n", conns)
 	fmt.Printf("Min split size:   %d bytes\n", minSplit)
 	fmt.Printf("Max retries:      %d\n", maxRetries)
 	fmt.Printf("Progress mode:    %s\n", progressMode)
-	fmt.Printf("Platform:         %s\n", platformOrDefault(platform))
+	fmt.Printf("Platform:         %s\n", orNone(platform, "(auto-detect)"))
+	fmt.Printf("Mirror endpoint:  %s\n", orNone(mirrorHost, "(none)"))
+	fmt.Printf("Mirror path:      %s\n", orNone(mirrorPath, "(none)"))
 	fmt.Printf("Auto mirror:      %t\n", autoMirror)
 
-	if mirrorHost != "" {
-		fmt.Println()
-		fmt.Printf("Mirror endpoint:  %s\n", mirrorHost)
-		fmt.Printf("Mirror path:      %s\n", mirrorPath)
-	}
-
 	return nil
+}
+
+func orNone(v, none string) string {
+	if v == "" {
+		return none
+	}
+	return v
 }
 
 // findConfigFile returns explicit when set, else ./dpull.yaml, else
@@ -214,18 +218,4 @@ func expandHome(p string) string {
 		return p
 	}
 	return filepath.Join(home, strings.TrimPrefix(p, "~"))
-}
-
-func proxyOrNone(p string) string {
-	if p == "" {
-		return "(none)"
-	}
-	return p
-}
-
-func platformOrDefault(p string) string {
-	if p == "" {
-		return "(auto-detect)"
-	}
-	return p
 }
