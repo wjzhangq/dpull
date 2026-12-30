@@ -27,7 +27,7 @@ var taskColumns = []taskcli.TaskColumn{
 	}},
 	{Header: "FORMAT", Width: 6, Value: taskFormat},
 	taskcli.SizeColumn,
-	taskcli.DoneColumn("LAYERS"),
+	taskcli.CountColumn("LAYERS"),
 	taskcli.ProgressColumn,
 	taskcli.UpdatedColumn,
 }
@@ -70,7 +70,7 @@ func printTaskLayers(task *store.TaskState) {
 	if task.Mirror.Endpoint != "" {
 		fmt.Printf("Mirror:   %s\n", task.Mirror.Endpoint)
 	}
-	fmt.Printf("Progress: %.1f%%\n", task.Progress()*100)
+	fmt.Printf("Progress: %s\n", taskcli.Percent(task))
 	fmt.Printf("Layers:   %d\n\n", len(task.Blobs))
 	taskcli.PrintBlobs(os.Stdout, task, "No layers recorded yet.", layerColumns)
 }

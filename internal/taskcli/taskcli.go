@@ -122,8 +122,8 @@ func OrDash(s string) string {
 	return s
 }
 
-// Done counts the blobs of task that are complete and verified.
-func Done(task *store.TaskState) (done, total int) {
+// Counts counts the blobs of task that are complete and verified.
+func Counts(task *store.TaskState) (done, total int) {
 	for _, b := range task.Blobs {
 		if b.State == "complete" && b.Verified {
 			done++
@@ -141,7 +141,7 @@ var (
 	}}
 
 	ProgressColumn = TaskColumn{Header: "PROGRESS", Width: 8, Right: true, Value: func(t *store.TaskState) string {
-		return fmt.Sprintf("%.1f%%", t.Progress()*100)
+		return Percent(t)
 	}}
 
 	UpdatedColumn = TaskColumn{Header: "UPDATED", Value: func(t *store.TaskState) string {
@@ -157,12 +157,22 @@ var (
 	BlobStatusColumn = BlobColumn{Header: "STATUS", Value: func(b Blob) string { return BlobStatus(b.BlobState) }}
 )
 
-// DoneColumn shows complete/total blobs under header, such as LAYERS.
-func DoneColumn(header string) TaskColumn {
+// CountColumn shows complete/total blobs under header, such as LAYERS.
+func CountColumn(header string) TaskColumn {
 	return TaskColumn{Header: header, Width: 8, Right: true, Value: func(t *store.TaskState) string {
-		done, total := Done(t)
+		done, total := Counts(t)
 		return fmt.Sprintf("%d/%d", done, total)
 	}}
+}
+
+// Percent formats the task's progress. A finished task is 100% even when
+// Progress falls short, as it does for image tasks.
+func Percent(t *store.TaskState) string {
+	p := t.Progress()
+	if t.Done() {
+		p = 1
+	}
+	return fmt.Sprintf("%.1f%%", p*100)
 }
 
 // BlobStatus describes the download state of one blob.

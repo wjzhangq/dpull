@@ -82,18 +82,79 @@ func TestPrintTasksEmpty(t *testing.T) {
 	}
 }
 
-func TestDoneColumnAndProgress(t *testing.T) {
+func TestCountColumnAndProgress(t *testing.T) {
 	task := store.NewTaskState("t1", "hf://a/b@main", store.ModelPlatform)
 	task.TotalSize = 10
 	task.Blobs = []store.BlobState{
 		{Digest: "link", State: "complete", Verified: true},
 		{Digest: "sha256:aa", Size: 10, State: "pending"},
 	}
-	if got := DoneColumn("FILES").Value(task); got != "1/2" {
+	if got := CountColumn("FILES").Value(task); got != "1/2" {
 		t.Errorf("done = %q", got)
 	}
 	if got := ProgressColumn.Value(task); got != "0.0%" {
 		t.Errorf("progress = %q", got)
+	}
+}
+
+func TestPercentFinishedImageTask(t *testing.T) {
+	// TotalSize counts the config blob, which Blobs does not track.
+	task := store.NewTaskState("img", "docker.io/library/alpine:3", "linux/amd64")
+	task.TotalSize = 110
+	task.Blobs = []store.BlobState{{Digest: "sha256:aa", Size: 100, State: "complete", Verified: true}}
+	if got := ProgressColumn.Value(task); got != "100.0%" {
+		t.Errorf("finished = %q", got)
+	}
+	task.Blobs[0].State = "downloading"
+	task.Blobs[0].Verified = false
+	if got := Percent(task); got != "0.0%" {
+		t.Errorf("unfinished = %q", got)
+	}
+}
+
+func TestRemoveMultiPlatformImageTask(t *testing.T) {
+	st := newStore(t)
+	index := putBlob(t, st, "index")
+	var manifests, configs []string
+	for _, p := range []string{"amd64", "arm64"} {
+		manifests = append(manifests, putBlob(t, st, "manifest "+p))
+		configs = append(configs, putBlob(t, st, "config "+p))
+	}
+	shared := putBlob(t, st, "base layer")
+	amd := putBlob(t, st, "amd64 layer")
+	arm := putBlob(t, st, "arm64 layer")
+
+	task := store.NewTaskState("multi", "docker.io/library/nginx:1.27", "all")
+	task.Format = "oci"
+	task.IndexDigest = index
+	task.ManifestDigest, task.ConfigDigest = manifests[0], configs[0]
+	task.Images = []store.ImageState{
+		{Platform: "linux/amd64", ManifestDigest: manifests[0], ConfigDigest: configs[0], Layers: []string{shared, amd}},
+		{Platform: "linux/arm64", ManifestDigest: manifests[1], ConfigDigest: configs[1], Layers: []string{shared, arm}},
+	}
+	for _, d := range []string{shared, amd, arm} {
+		task.Blobs = append(task.Blobs, store.BlobState{Digest: d, Size: st.BlobSize(d), State: "complete", Verified: true})
+	}
+	if err := task.Save(st.TaskPath("multi")); err != nil {
+		t.Fatal(err)
+	}
+	other := store.NewTaskState("single", "docker.io/library/nginx:1.27", "linux/amd64")
+	other.Blobs = []store.BlobState{{Digest: shared, State: "complete", Verified: true}}
+	if err := other.Save(st.TaskPath("single")); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := Remove(st, RemoveOptions{IDs: []string{"multi"}, Stdout: &out, Stderr: &out}); err != nil {
+		t.Fatal(err)
+	}
+	if !st.BlobExists(shared) {
+		t.Error("layer shared with another task was removed")
+	}
+	for _, d := range append(append([]string{index, amd, arm}, manifests...), configs...) {
+		if st.BlobExists(d) {
+			t.Errorf("blob %s of the removed task was kept", d)
+		}
 	}
 }
 

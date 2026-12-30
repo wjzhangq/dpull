@@ -70,7 +70,7 @@ var taskColumns = []taskcli.TaskColumn{
 	taskcli.IDColumn,
 	{Header: "MODEL", Width: 40, MaxWidth: 48, Value: taskName},
 	taskcli.SizeColumn,
-	taskcli.DoneColumn("FILES"),
+	taskcli.CountColumn("FILES"),
 	taskcli.ProgressColumn,
 	{Header: "OUTPUT", Width: 24, MaxWidth: 48, Value: func(t *store.TaskState) string { return taskcli.OrDash(t.Output) }},
 	taskcli.UpdatedColumn,
@@ -88,7 +88,7 @@ func taskName(t *store.TaskState) string {
 }
 
 func printTaskFiles(w io.Writer, task *store.TaskState) {
-	done, total := taskcli.Done(task)
+	done, total := taskcli.Counts(task)
 	fmt.Fprintf(w, "Task:     %s\n", task.TaskID)
 	fmt.Fprintf(w, "Model:    %s\n", taskName(task))
 	if task.Mirror.Endpoint != "" {
@@ -97,7 +97,7 @@ func printTaskFiles(w io.Writer, task *store.TaskState) {
 	fmt.Fprintf(w, "Output:   %s\n", taskcli.OrDash(task.Output))
 	fmt.Fprintf(w, "Include:  %s\n", taskcli.OrDash(strings.Join(task.Includes, " ")))
 	fmt.Fprintf(w, "Exclude:  %s\n", taskcli.OrDash(strings.Join(task.Excludes, " ")))
-	fmt.Fprintf(w, "Progress: %.1f%%\n", task.Progress()*100)
+	fmt.Fprintf(w, "Progress: %s\n", taskcli.Percent(task))
 	fmt.Fprintf(w, "Files:    %d/%d\n\n", done, total)
 	taskcli.PrintBlobs(w, task, "No files recorded yet.", fileColumns)
 }
