@@ -1,29 +1,29 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 
 	"github.com/spf13/cobra"
-	"github.com/spf13/viper"
+	"github.com/spf13/pflag"
 	"github.com/wjzhangq/dpull/pkg/version"
 )
 
 var (
-	cfgFile      string
-	cacheDir     string
-	proxy        string
-	jobs         int
-	conns        int
-	minSplit     int64
-	maxRetries   int
-	progressMode string
-	platform     string
-	mirrorHost   string
-	mirrorPath   string
-	autoMirror   bool
-	plainHTTP    bool
+	cfgFile        string
+	configFileUsed string
+	cacheDir       string
+	proxy          string
+	jobs           int
+	conns          int
+	minSplit       int64
+	maxRetries     int
+	progressMode   string
+	platform       string
+	mirrorHost     string
+	mirrorPath     string
+	autoMirror     bool
+	plainHTTP      bool
 )
 
 var rootCmd = &cobra.Command{
@@ -98,20 +98,6 @@ func init() {
 
 	rootCmd.PersistentFlags().StringVar(&cacheMaxSize, "cache-max-size", "", "evict least recently used cache to stay under this size, e.g. 100G (default: no limit)")
 
-	// Bind flags to viper
-	viper.BindPFlag("cache_dir", rootCmd.PersistentFlags().Lookup("cache-dir"))
-	viper.BindPFlag("network.proxy", rootCmd.PersistentFlags().Lookup("proxy"))
-	viper.BindPFlag("download.jobs", rootCmd.PersistentFlags().Lookup("jobs"))
-	viper.BindPFlag("download.connections", rootCmd.PersistentFlags().Lookup("connections"))
-	viper.BindPFlag("download.min_split_size", rootCmd.PersistentFlags().Lookup("min-split-size"))
-	viper.BindPFlag("download.max_retries", rootCmd.PersistentFlags().Lookup("max-retries"))
-	viper.BindPFlag("ui.progress", rootCmd.PersistentFlags().Lookup("progress"))
-	viper.BindPFlag("platform", rootCmd.PersistentFlags().Lookup("platform"))
-	viper.BindPFlag("mirror.endpoint", rootCmd.PersistentFlags().Lookup("mirror"))
-	viper.BindPFlag("mirror.path_template", rootCmd.PersistentFlags().Lookup("mirror-path"))
-	viper.BindPFlag("cache.max_size", rootCmd.PersistentFlags().Lookup("cache-max-size"))
-	viper.BindPFlag("cache.keep_after_success", rootCmd.Flags().Lookup("keep-cache"))
-
 	// Add subcommands
 	rootCmd.AddCommand(mirrorsCmd)
 	rootCmd.AddCommand(infoCmd)
@@ -123,66 +109,28 @@ func init() {
 
 	// Set PersistentPreRunE after rootCmd is fully initialized
 	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
-		return initConfig()
+		return initConfig(cmd)
 	}
 }
 
-func initConfig() error {
-	if cfgFile != "" {
-		viper.SetConfigFile(cfgFile)
-	} else {
-		// Look for config in current directory
-		viper.AddConfigPath(".")
-		viper.SetConfigName("dpull")
-
-		// Also look in ~/.dpull/
-		if home, err := os.UserHomeDir(); err == nil {
-			viper.AddConfigPath(filepath.Join(home, ".dpull"))
+// initConfig applies the config file and DPULL_* environment variables to
+// every flag the command line left unset.
+func initConfig(cmd *cobra.Command) error {
+	path, err := findConfigFile(cfgFile)
+	if err != nil {
+		return err
+	}
+	lookup := func(name string) *pflag.Flag {
+		if f := cmd.Flags().Lookup(name); f != nil {
+			return f
 		}
+		// Root-only flags such as --keep-cache still apply when a
+		// subcommand like resume runs the pull.
+		return rootCmd.Flags().Lookup(name)
 	}
-
-	viper.SetConfigType("yaml")
-	viper.AutomaticEnv()
-
-	// Proxy env variable mapping
-	viper.BindEnv("network.proxy", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
-
-	if err := viper.ReadInConfig(); err != nil {
-		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
-			return fmt.Errorf("read config: %w", err)
-		}
+	if err := loadConfig(lookup, path); err != nil {
+		return err
 	}
-
-	// Apply config values to globals if flags weren't explicitly set
-	cmd := rootCmd
-	if !cmd.PersistentFlags().Changed("cache-dir") {
-		cacheDir = viper.GetString("cache_dir")
-	}
-	cacheMaxSize = viper.GetString("cache.max_size")
-	if !cmd.Flags().Changed("keep-cache") {
-		keepCache = viper.GetBool("cache.keep_after_success")
-	}
-	if !cmd.PersistentFlags().Changed("proxy") {
-		proxy = viper.GetString("network.proxy")
-	}
-	if !cmd.PersistentFlags().Changed("jobs") {
-		jobs = viper.GetInt("download.jobs")
-		if jobs == 0 {
-			jobs = 3
-		}
-	}
-	if !cmd.PersistentFlags().Changed("connections") {
-		conns = viper.GetInt("download.connections")
-		if conns == 0 {
-			conns = 8
-		}
-	}
-	if !cmd.PersistentFlags().Changed("progress") {
-		progressMode = viper.GetString("ui.progress")
-		if progressMode == "" {
-			progressMode = "bar"
-		}
-	}
-
+	configFileUsed = path
 	return nil
 }

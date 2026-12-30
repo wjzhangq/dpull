@@ -258,27 +258,34 @@ mpull rm --all
 
 ## 配置文件
 
-dpull 按顺序查找配置文件：`--config` 指定的文件，当前目录的 `dpull.yaml`，`~/.dpull/config.yaml`。命令行 flag 优先于配置文件。
+dpull 按顺序查找配置文件：`--config` 指定的文件（不存在时报错），当前目录的 `dpull.yaml`，`~/.dpull/config.yaml`。只读第一个找到的。
 
-目前读取的配置项只有这些：
+优先级（从高到低）：命令行 flag > `DPULL_*` 环境变量 > 配置文件 > 默认值。环境变量名是 `DPULL_` 加上大写的键名，`.` 换成 `_`，如 `DPULL_DOWNLOAD_JOBS=5`、`DPULL_PLATFORM=linux/arm64`、`DPULL_MIRROR_ENDPOINT=docker.1ms.run`。
+
+读取的配置项就是下面这些，值都是默认值。`dpull config init` 在 `~/.dpull/config.yaml` 写的就是这份模板（已存在时报错），生成后不改任何值时行为和没有配置文件一样：
 
 ```yaml
-cache_dir: ~/.dpull/cache     # 缓存目录，对应 --cache-dir。注意是顶层的 cache_dir
+cache_dir: ~/.dpull/cache      # 缓存目录，对应 --cache-dir。注意是顶层的 cache_dir；~ 会展开
 cache:
-  max_size: "100G"            # 缓存上限，对应 --cache-max-size。不写或 "0" 表示不限制
-  keep_after_success: false   # 完成后保留缓存，对应 --keep-cache
+  max_size: ""                 # 缓存上限，对应 --cache-max-size，如 "100G"。空或 "0" 表示不限制
+  keep_after_success: false    # 完成后保留缓存，对应 --keep-cache
 network:
-  proxy: ""                   # HTTP 代理，对应 --proxy
+  proxy: ""                    # HTTP 代理，对应 --proxy。空时用环境变量 HTTP_PROXY / HTTPS_PROXY
 download:
-  jobs: 3                     # 最大并发下载 blob 数，对应 -j
-  connections: 8              # 每个 blob 的连接数，对应 -x
+  jobs: 3                      # 最大并发下载 blob 数，对应 -j
+  connections: 8               # 每个 blob 的连接数，对应 -x
+  min_split_size: 20M          # 启用分片的最小大小，对应 --min-split-size。字节数或 20M 这样的大小
+  max_retries: 10              # 每个分片的最大重试次数，对应 --max-retries
 ui:
-  progress: bar               # 进度显示模式，对应 --progress
+  progress: bar                # 进度显示模式，对应 --progress
+platform: ""                   # 目标平台，对应 --platform，如 linux/arm64。空表示本机平台
+mirror:
+  endpoint: ""                 # 镜像站，对应 -m：内置简称或地址
+  path_template: ""            # 路径模板，对应 --mirror-path
+  auto: true                   # docker.io 连不上时自动试内置镜像站，对应 --auto-mirror
 ```
 
-`dpull config init` 会在 `~/.dpull/config.yaml` 写一份模板（已存在时报错）。模板里只有 `cache.max_size`、`cache.keep_after_success` 和 `network.proxy` 会生效，其余的 `defaults.*`、`cache.dir`、`network.timeout`、`network.connect_timeout`、`network.user_agent`、`auth`、`mirror` 目前不会被读取。注意模板写了 `max_size: "100G"`，生成之后缓存上限就是 100G。
-
-平台、镜像站、分片大小和重试次数只能用 flag 设置。registry 凭据只从 Docker 的配置文件读取（见常见问题）。
+值写错（如 `max_retries: many`）时直接报错，指出是哪个键。`dpull resume` 仍然沿用任务记录的平台；配置文件或环境变量里的 `platform` 和任务不同也不会报错，只有命令行 `--platform` 不同才报错。registry 凭据只从 Docker 的配置文件读取（见常见问题）。
 
 ### 查看当前配置
 
@@ -286,7 +293,7 @@ ui:
 dpull config show
 ```
 
-显示使用的配置文件，以及缓存目录、代理、并发数、连接数、分片大小、重试次数、进度模式和平台的当前值。
+显示使用的配置文件，以及缓存目录、代理、并发数、连接数、分片大小、重试次数、进度模式、平台、自动镜像站和镜像站的当前值（已经合并了 flag、环境变量和配置文件）。
 
 ## 命令行选项
 
@@ -348,8 +355,9 @@ dpull version                  显示版本
 代理优先级（从高到低）：
 
 1. `--proxy` 命令行标志
-2. 配置文件中的 `network.proxy`
-3. 环境变量 `HTTP_PROXY` / `HTTPS_PROXY`
+2. 环境变量 `DPULL_NETWORK_PROXY`
+3. 配置文件中的 `network.proxy`
+4. 环境变量 `HTTP_PROXY` / `HTTPS_PROXY`（以及 `NO_PROXY`）
 
 示例：
 
@@ -486,7 +494,7 @@ dpull rm --all
 
 ### 4. 认证失败
 
-dpull 从 `$DOCKER_CONFIG/config.json` 或 `~/.docker/config.json` 读取 registry 凭据（`auths` 里的 `auth`、`username`/`password` 或 `identitytoken`），可以先 `docker login` 写入。配了 `credsStore` 或 `credHelpers` 的 registry 不会调用外部凭据助手，dpull 会打印警告并匿名访问。dpull 的配置文件里的 `auth` 不会被读取。
+dpull 从 `$DOCKER_CONFIG/config.json` 或 `~/.docker/config.json` 读取 registry 凭据（`auths` 里的 `auth`、`username`/`password` 或 `identitytoken`），可以先 `docker login` 写入。配了 `credsStore` 或 `credHelpers` 的 registry 不会调用外部凭据助手，dpull 会打印警告并匿名访问。dpull 自己的配置文件不存放凭据。
 
 ## 架构设计
 
@@ -543,7 +551,6 @@ dpull/
 ├── internal/
 │   ├── archive/        # docker-archive tar 与 OCI layout 组装
 │   ├── auth/           # Docker 凭据兼容
-│   ├── config/         # 配置结构定义（CLI 目前不使用，配置由 cmd/dpull/root.go 读取）
 │   ├── diskspace/      # 剩余空间、空间预检、缓存上限
 │   ├── downloader/     # 多连接下载引擎
 │   ├── model/          # Hugging Face / ModelScope

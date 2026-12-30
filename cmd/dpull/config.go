@@ -4,10 +4,64 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
+	"github.com/wjzhangq/dpull/internal/diskspace"
 )
+
+// configKeys pairs every config file key with the flag it sets. The
+// environment variable is DPULL_ plus the key upper-cased with "." as "_",
+// e.g. DPULL_DOWNLOAD_JOBS.
+var configKeys = []struct{ key, flag string }{
+	{"cache_dir", "cache-dir"},
+	{"cache.max_size", "cache-max-size"},
+	{"cache.keep_after_success", "keep-cache"},
+	{"network.proxy", "proxy"},
+	{"download.jobs", "jobs"},
+	{"download.connections", "connections"},
+	{"download.min_split_size", "min-split-size"},
+	{"download.max_retries", "max-retries"},
+	{"ui.progress", "progress"},
+	{"platform", "platform"},
+	{"mirror.endpoint", "mirror"},
+	{"mirror.path_template", "mirror-path"},
+	{"mirror.auto", "auto-mirror"},
+}
+
+// configTemplate holds every key in configKeys at its default value.
+const configTemplate = `# dpull configuration file
+# Precedence: command-line flag > DPULL_* environment variable > this file > default.
+# Environment variable names: DPULL_ + key in upper case with "." as "_",
+# e.g. DPULL_DOWNLOAD_JOBS=5 or DPULL_MIRROR_ENDPOINT=docker.1ms.run.
+
+cache_dir: ~/.dpull/cache      # --cache-dir
+cache:
+  max_size: ""                 # --cache-max-size, e.g. "100G"; empty or "0" means no limit
+  keep_after_success: false    # --keep-cache
+
+network:
+  proxy: ""                    # --proxy, e.g. http://127.0.0.1:7890; empty uses HTTP_PROXY/HTTPS_PROXY
+
+download:
+  jobs: 3                      # -j, blobs downloaded at once
+  connections: 8               # -x, connections per blob
+  min_split_size: 20M          # --min-split-size, bytes or a size such as 20M
+  max_retries: 10              # --max-retries, retries per piece
+
+ui:
+  progress: bar                # --progress: bar, plain, json, none
+
+platform: ""                   # --platform, e.g. linux/arm64; empty means this host
+
+mirror:
+  endpoint: ""                 # -m, built-in name (1ms, daocloud, ...) or host[/prefix]
+  path_template: ""            # --mirror-path; empty uses the endpoint as-is
+  auto: true                   # --auto-mirror, try built-in mirrors when docker.io is unreachable
+`
 
 var configCmd = &cobra.Command{
 	Use:   "config",
@@ -50,49 +104,7 @@ func runConfigInit(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("create config dir: %w", err)
 	}
 
-	// Default config template
-	defaultConfig := `# dpull configuration file
-
-# Default settings
-defaults:
-  platform: ""              # Target platform (e.g., linux/amd64, linux/arm64)
-  connections: 8            # Connections per blob
-  jobs: 3                   # Max concurrent blob downloads
-  min_split_size: "20M"     # Minimum size to enable splitting
-  max_tries: 10             # Max retries per piece
-  check_integrity: true     # Verify sha256 after download
-
-# Cache settings
-cache:
-  dir: ~/.dpull/cache       # Cache directory
-  max_size: "100G"          # Evict least recently used blobs above this size
-  keep_after_success: false # Keep blobs after successful tar creation
-
-# Network settings
-network:
-  proxy: ""                 # HTTP proxy (e.g., http://127.0.0.1:7890)
-  timeout: "60s"            # Request timeout
-  connect_timeout: "15s"    # Connection timeout
-  user_agent: "dpull/1.0"   # User agent
-
-# Authentication (optional)
-# Credentials here are used only if not found in ~/.docker/config.json
-auth:
-  registries: {}
-    # docker.io:
-    #   username: "myuser"
-    #   password: "mypass"
-    # ghcr.io:
-    #   username: "myuser"
-    #   password_env: "GITHUB_TOKEN"
-
-# Mirror configuration (optional)
-# mirror:
-#   endpoint: "docker.1ms.run"
-`
-
-	// Write config file
-	if err := os.WriteFile(configPath, []byte(defaultConfig), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(configTemplate), 0644); err != nil {
 		return fmt.Errorf("write config: %w", err)
 	}
 
@@ -105,9 +117,8 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 	fmt.Println("Current configuration:")
 	fmt.Println()
 
-	// Show config file location
-	if viper.ConfigFileUsed() != "" {
-		fmt.Printf("Config file: %s\n", viper.ConfigFileUsed())
+	if configFileUsed != "" {
+		fmt.Printf("Config file: %s\n", configFileUsed)
 	} else {
 		fmt.Println("Config file: (none, using defaults)")
 	}
@@ -122,6 +133,7 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 	fmt.Printf("Max retries:      %d\n", maxRetries)
 	fmt.Printf("Progress mode:    %s\n", progressMode)
 	fmt.Printf("Platform:         %s\n", platformOrDefault(platform))
+	fmt.Printf("Auto mirror:      %t\n", autoMirror)
 
 	if mirrorHost != "" {
 		fmt.Println()
@@ -130,6 +142,78 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+// findConfigFile returns explicit when set, else ./dpull.yaml, else
+// ~/.dpull/config.yaml (the file config init writes). Empty when none exists.
+func findConfigFile(explicit string) (string, error) {
+	if explicit != "" {
+		if _, err := os.Stat(explicit); err != nil {
+			return "", fmt.Errorf("read config: %w", err)
+		}
+		return explicit, nil
+	}
+	candidates := []string{"dpull.yaml"}
+	if home, err := os.UserHomeDir(); err == nil {
+		candidates = append(candidates, filepath.Join(home, ".dpull", "config.yaml"))
+	}
+	for _, p := range candidates {
+		if _, err := os.Stat(p); err == nil {
+			return p, nil
+		}
+	}
+	return "", nil
+}
+
+// loadConfig sets each flag in configKeys that was not given on the command
+// line from its DPULL_* environment variable or, failing that, from the
+// config file at path. Flags set this way keep Changed false, so code that
+// asks whether the user passed a flag (resume) sees only the command line.
+func loadConfig(lookup func(name string) *pflag.Flag, path string) error {
+	v := viper.New()
+	v.SetEnvPrefix("DPULL")
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	v.AutomaticEnv()
+	if path != "" {
+		v.SetConfigFile(path)
+		v.SetConfigType("yaml")
+		if err := v.ReadInConfig(); err != nil {
+			return fmt.Errorf("read config %s: %w", path, err)
+		}
+	}
+
+	for _, k := range configKeys {
+		f := lookup(k.flag)
+		if f == nil || f.Changed || !v.IsSet(k.key) {
+			continue
+		}
+		val := v.GetString(k.key)
+		switch k.key {
+		case "cache_dir":
+			val = expandHome(val)
+		case "download.min_split_size":
+			n, err := diskspace.ParseSize(val)
+			if err != nil {
+				return fmt.Errorf("config %s: %w", k.key, err)
+			}
+			val = strconv.FormatInt(n, 10)
+		}
+		if err := f.Value.Set(val); err != nil {
+			return fmt.Errorf("config %s: invalid value %q: %w", k.key, val, err)
+		}
+	}
+	return nil
+}
+
+func expandHome(p string) string {
+	if p != "~" && !strings.HasPrefix(p, "~/") {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return p
+	}
+	return filepath.Join(home, strings.TrimPrefix(p, "~"))
 }
 
 func proxyOrNone(p string) string {

@@ -152,7 +152,7 @@ dpull --platform linux/arm64 \
 | `--jobs` | `-j` | 3 | 并发下载的 blob 数 |
 | `--min-split-size` | | 20971520（20MiB） | 小于此字节数的 blob 不分片 |
 | `--max-retries` | | 10 | 单分片最大重试次数 |
-| `--proxy` | | 配置文件或环境变量 | HTTP 代理，如 `http://127.0.0.1:7890` |
+| `--proxy` | | `DPULL_NETWORK_PROXY`、配置文件或 `HTTP_PROXY` | HTTP 代理，如 `http://127.0.0.1:7890` |
 | `--plain-http` | | false | 访问源 registry 用 HTTP（仅测试用） |
 | `--progress` | | `bar` | `bar` / `plain` / `json` / `none` |
 
@@ -244,29 +244,38 @@ WorkingDir: /
 
 ## 4. 配置文件
 
-路径优先级：`--config` 指定 > `./dpull.yaml` > `~/.dpull/config.yaml`。flag 显式设置时优先于配置文件。配置由 `cmd/dpull/root.go` 的 `initConfig` 用 viper 读取，目前生效的键只有：
+路径：`--config` 指定（文件不存在时报错）> `./dpull.yaml` > `~/.dpull/config.yaml`，只读第一个存在的（`cmd/dpull/config.go` 的 `findConfigFile`）。
+
+优先级：命令行 flag > `DPULL_*` 环境变量 > 配置文件 > flag 默认值。环境变量名是 `DPULL_` + 大写键名，`.` 换成 `_`（`DPULL_DOWNLOAD_JOBS`、`DPULL_MIRROR_ENDPOINT`）。
+
+实现：`cmd/dpull/config.go` 里的 `configKeys` 是唯一的键表，每个键对应一个 flag。根命令的 `PersistentPreRunE` 调 `initConfig` → `loadConfig`：用一个新的 viper 实例读文件和环境变量，对命令行没给的 flag（`Changed` 为 false）调用 `flag.Value.Set` 写入。所以全局变量只通过 flag 赋值，且配置来的值不会把 flag 标成 `Changed`，`resume` 判断“用户是否显式传了 `--platform`”时只看命令行。值解析失败时报错并指出键名。`download.min_split_size` 先按 `diskspace.ParseSize` 解析（字节数或 `20M`），`cache_dir` 展开开头的 `~`。
+
+全部键，值为默认值。`dpull config init` 写到 `~/.dpull/config.yaml` 的模板（`configTemplate`）就是这一份，测试保证模板的键与 `configKeys` 完全一致、且加载模板后每个 flag 仍等于默认值：
 
 ```yaml
-cache_dir: ~/.dpull/cache     # 对应 --cache-dir（顶层键）
+cache_dir: ~/.dpull/cache      # --cache-dir（顶层键）
 cache:
-  max_size: "100G"            # 对应 --cache-max-size；空或 "0" 不限制
-  keep_after_success: false   # 对应 --keep-cache
+  max_size: ""                 # --cache-max-size；空或 "0" 不限制
+  keep_after_success: false    # --keep-cache
 network:
-  proxy: ""                   # 对应 --proxy
+  proxy: ""                    # --proxy
 download:
-  jobs: 3                     # 对应 -j
-  connections: 8              # 对应 -x
+  jobs: 3                      # -j
+  connections: 8               # -x
+  min_split_size: 20M          # --min-split-size
+  max_retries: 10              # --max-retries
 ui:
-  progress: bar               # 对应 --progress
+  progress: bar                # --progress
+platform: ""                   # --platform
+mirror:
+  endpoint: ""                 # -m
+  path_template: ""            # --mirror-path
+  auto: true                   # --auto-mirror
 ```
 
-代理优先级：`--proxy` > `network.proxy` > 环境变量 `HTTP_PROXY` / `HTTPS_PROXY` / `http_proxy` / `https_proxy`。
+代理优先级：`--proxy` > `DPULL_NETWORK_PROXY` > `network.proxy` > `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（都为空时 `registry.Client` 的 Transport 用 `http.ProxyFromEnvironment`）。
 
-已知差异（待代码修正）：
-
-- `dpull config init` 写出的模板用的是 `defaults.*`、`cache.dir`、`network.timeout` / `connect_timeout` / `user_agent`、`auth.registries`、`mirror.endpoint` 这些键，除了 `cache.max_size`、`cache.keep_after_success`、`network.proxy` 以外都不会被读取。模板里 `max_size: "100G"`，所以生成模板后缓存上限即为 100G。
-- `platform`、`mirror.endpoint`、`mirror.path_template`、`download.min_split_size`、`download.max_retries` 虽然在 `root.go` 里和 flag 绑定，但没有回填到全局变量，写在配置文件里不生效。
-- `internal/config` 包定义了完整的配置结构，但 CLI 没有使用它。
+新增配置项：在 `configKeys` 和 `configTemplate` 各加一行，flag 本身照常在 `root.go` / `pull.go` 定义。
 
 registry 凭据只从 `$DOCKER_CONFIG/config.json` 或 `~/.docker/config.json` 读取（`auths` 里的 `auth`、`username`/`password`、`identitytoken`）。配了 `credsStore` / `credHelpers` 的 registry 不调用外部助手，打印警告后匿名访问。
 
@@ -308,7 +317,6 @@ mpull 不读配置文件，所有设置都用 flag。
 | `internal/auth` | 读取 Docker `config.json` 凭据 |
 | `internal/taskcli` | dpull 与 mpull 共用的任务表格、任务查找和删除 |
 | `internal/model` | mpull：Hugging Face / ModelScope 文件列表、解析、下载与放置 |
-| `internal/config` | 配置结构定义（目前 CLI 未使用，见第 4 节） |
 
 ### 5.2 主流程（`runPull`）
 
@@ -692,7 +700,7 @@ dpull/
 ├── cmd/
 │   ├── dpull/
 │   │   ├── main.go
-│   │   ├── root.go               # 根命令、全局 flag、配置读取
+│   │   ├── root.go               # 根命令、全局 flag
 │   │   ├── pull.go               # 默认命令：下载、组装、交付
 │   │   ├── fetch.go              # 来源选择与镜像站探测
 │   │   ├── platforms.go          # 平台选择、格式切换、多平台 index
@@ -703,7 +711,7 @@ dpull/
 │   │   ├── resume.go
 │   │   ├── rm.go
 │   │   ├── mirrors.go
-│   │   ├── config.go
+│   │   ├── config.go             # 配置键表、读取与优先级、config init|show
 │   │   └── version.go
 │   └── mpull/
 │       ├── main.go
@@ -714,7 +722,6 @@ dpull/
 ├── internal/
 │   ├── archive/                  # docker.go、oci.go
 │   ├── auth/                     # keychain.go：Docker config.json
-│   ├── config/                   # 配置结构（CLI 未使用）
 │   ├── diskspace/                # 剩余空间、预检计划、缓存上限
 │   ├── downloader/               # 调度、分片、重试
 │   ├── mirror/                   # 内置镜像站、模板
@@ -845,13 +852,13 @@ dpull --platform linux/arm64 -x 8 -j 3 -m docker.1ms.run \
 - [x] 磁盘空间预检、低空间模式、写满提示、`cache.max_size` LRU 回收、引用计数清理
 - [x] `info` / `ls` / `resume` / `rm` / `mirrors` / `config init|show` / `version`
 - [x] 代理（flag / 配置 / 环境变量）
+- [x] 配置文件：所有键都生效，优先级 flag > `DPULL_*` 环境变量 > 配置文件 > 默认值
 - [x] 进度显示 bar / plain / json / none
 - [x] mpull：Hugging Face / HF-Mirror / ModelScope，`info` / `mirrors` / `ls` / `rm`
 - [x] GitHub Actions 打 tag 发布
 
 未实现：
 
-- [ ] 配置文件只生效部分键，`config init` 模板与实际读取的键不一致（见第 4 节）
 - [ ] 凭据助手（`credsStore` / `credHelpers`）
 - [ ] 限速
 - [ ] CI 工作流（每次提交跑测试）
