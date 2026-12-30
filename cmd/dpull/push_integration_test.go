@@ -17,6 +17,7 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/validate"
+	"github.com/wjzhangq/dpull/internal/diskspace"
 )
 
 // uploadGate wraps an in-memory registry. While limit is non-negative it
@@ -233,5 +234,19 @@ func TestPushRejectsDigestTarget(t *testing.T) {
 	}
 	if gate.uploads.Load() != 0 {
 		t.Fatal("rejected target still received uploads")
+	}
+}
+
+func TestPushOnlyNeedsNoArtifactSpace(t *testing.T) {
+	savedRef, savedOut := pushRef, outputPath
+	t.Cleanup(func() { pushRef, outputPath = savedRef, savedOut })
+
+	pushRef, outputPath = "harbor.local/proj/nginx:1.27", ""
+	if _, kind := outputTarget("nginx:1.27", "linux/amd64", formatDocker); kind != diskspace.OutputNone {
+		t.Fatalf("push-only output kind = %v, want OutputNone", kind)
+	}
+	outputPath = "nginx.tar"
+	if _, kind := outputTarget("nginx:1.27", "linux/amd64", formatDocker); kind != diskspace.OutputCopy {
+		t.Fatalf("push with -o output kind = %v, want OutputCopy", kind)
 	}
 }
