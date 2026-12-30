@@ -47,6 +47,12 @@ Examples:
   # Rename the image stored in the tar
   dpull -m docker.1ms.run --name mynginx:1.27 nginx:1.27
 
+  # Every platform as an OCI layout directory (skopeo, crane, ctr)
+  dpull --format oci --all-platforms nginx:1.27
+
+  # Two platforms in one oci-archive tar
+  dpull --platform linux/amd64,linux/arm64 -o nginx.tar nginx:1.27
+
   # Multi-connection download
   dpull -x 16 -j 5 docker.io/lmsysorg/sglang:v0.5.15`,
 	Version: version.String(),
@@ -74,7 +80,7 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&progressMode, "progress", "bar", "progress mode: bar, plain, json, none")
 
 	// Platform selection
-	rootCmd.PersistentFlags().StringVar(&platform, "platform", "", "target platform (e.g., linux/amd64, linux/arm64)")
+	rootCmd.PersistentFlags().StringVar(&platform, "platform", "", "target platform, e.g. linux/arm64; several comma-separated (implies --format oci)")
 
 	// Mirror configuration. The address is a registry host, optionally with a
 	// path prefix. The image repository is appended, so -m docker.1ms.run

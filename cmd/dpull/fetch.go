@@ -26,7 +26,7 @@ func prepareFetch(ctx context.Context, client *registry.Client, image *ref.Refer
 			return nil, nil, nil, err
 		}
 		fmt.Printf("Using mirror: %s\n", fetchRef.String())
-		manifest, err := client.GetManifest(ctx, fetchRef, platformName)
+		manifest, err := fetchImageManifest(ctx, client, fetchRef, platformName)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("fetch manifest: %w", err)
 		}
@@ -34,7 +34,7 @@ func prepareFetch(ctx context.Context, client *registry.Client, image *ref.Refer
 	}
 
 	if !autoMirror || !mirror.IsDockerHub(image.Registry) {
-		manifest, err := client.GetManifest(ctx, image, platformName)
+		manifest, err := fetchImageManifest(ctx, client, image, platformName)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("fetch manifest: %w", err)
 		}
@@ -42,7 +42,7 @@ func prepareFetch(ctx context.Context, client *registry.Client, image *ref.Refer
 	}
 
 	tryCtx, cancel := context.WithTimeout(ctx, manifestProbeTimeout)
-	manifest, err := client.GetManifest(tryCtx, image, platformName)
+	manifest, err := fetchImageManifest(tryCtx, client, image, platformName)
 	cancel()
 	if err == nil {
 		return image, manifest, append([]*ref.Reference{image}, fallbacks(image)...), nil
@@ -124,7 +124,7 @@ func probeTier(ctx context.Context, client *registry.Client, image *ref.Referenc
 			fetchRef := mirror.FetchRef(host, repoPath, image)
 			tryCtx, tryCancel := context.WithTimeout(ctx, manifestProbeTimeout)
 			defer tryCancel()
-			manifest, err := client.GetManifest(tryCtx, fetchRef, platformName)
+			manifest, err := fetchImageManifest(tryCtx, client, fetchRef, platformName)
 			hits <- probeHit{ref: fetchRef, manifest: manifest, err: err, name: site.Name}
 		}(site)
 	}

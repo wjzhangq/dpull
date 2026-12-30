@@ -91,11 +91,25 @@ func (c *Client) getIndex(ctx context.Context, r *ref.Reference) (*Index, *Manif
 	return nil, manifest, nil
 }
 
+// GetEntryManifest fetches the manifest of one entry of idx. Unlike
+// GetPlatformManifest it can reach entries that share a platform string.
+func (c *Client) GetEntryManifest(ctx context.Context, r *ref.Reference, idx *Index, entry IndexEntry) (*Manifest, error) {
+	authedClient, err := c.authenticate(ctx, r.Registry, r.Repo())
+	if err != nil {
+		return nil, fmt.Errorf("authenticate: %w", err)
+	}
+	return authedClient.getEntryManifest(ctx, r, idx, entry)
+}
+
 func (c *Client) getPlatformManifest(ctx context.Context, r *ref.Reference, idx *Index, platform string) (*Manifest, error) {
 	entry, err := idx.Select(platform)
 	if err != nil {
 		return nil, err
 	}
+	return c.getEntryManifest(ctx, r, idx, entry)
+}
+
+func (c *Client) getEntryManifest(ctx context.Context, r *ref.Reference, idx *Index, entry IndexEntry) (*Manifest, error) {
 	body, contentType, err := c.fetchManifest(ctx, r, entry.Digest, acceptManifest, "fetch platform manifest")
 	if err != nil {
 		return nil, err
@@ -175,6 +189,17 @@ func manifestMediaType(contentType string) string {
 		return contentType
 	}
 	return MediaTypeOCIManifest
+}
+
+// ParseIndex decodes a raw image index or manifest list, e.g. one read back
+// from the cache, and sets Digest from its bytes.
+func ParseIndex(body []byte) (*Index, error) {
+	idx, err := parseIndex(body, "")
+	if err != nil {
+		return nil, err
+	}
+	idx.Digest = sha256Digest(body)
+	return idx, nil
 }
 
 func parseIndex(body []byte, contentType string) (*Index, error) {

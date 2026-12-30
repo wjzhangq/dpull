@@ -58,8 +58,14 @@ func restoreTaskIdentity(taskState *store.TaskState) error {
 	if rootCmd.PersistentFlags().Changed("platform") && platform != taskState.Platform {
 		return fmt.Errorf("task %s is platform %s, not %s", taskState.TaskID, taskState.Platform, platform)
 	}
-	if taskState.Platform != "" {
+	if taskState.Platform == allPlatformsKey {
+		allPlatforms = true
+		platform = ""
+	} else if taskState.Platform != "" {
 		platform = taskState.Platform
+	}
+	if !rootCmd.Flags().Changed("format") && taskState.Format != "" {
+		outputFormat = taskState.Format
 	}
 	if !rootCmd.PersistentFlags().Changed("mirror") && taskState.Mirror.Endpoint != "" {
 		mirrorHost = taskState.Mirror.Endpoint

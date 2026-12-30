@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"encoding/json"
 	"fmt"
 	"runtime"
 	"strings"
@@ -30,6 +31,54 @@ func (idx *Index) Platforms() []string {
 		out = append(out, m.Platform)
 	}
 	return out
+}
+
+// Subset returns an index listing only the entries whose digest is in
+// digests, in source order. Each kept entry is copied verbatim, so its
+// platform, annotations and size are unchanged. When every source entry is
+// kept the original bytes are returned and the digest stays the same;
+// otherwise the index is re-encoded (attestation entries count as dropped).
+func (idx *Index) Subset(digests []string) ([]byte, error) {
+	keep := make(map[string]bool, len(digests))
+	for _, d := range digests {
+		keep[d] = true
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(idx.Raw, &doc); err != nil {
+		return nil, fmt.Errorf("parse index: %w", err)
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(doc["manifests"], &entries); err != nil {
+		return nil, fmt.Errorf("parse index manifests: %w", err)
+	}
+	kept := make([]json.RawMessage, 0, len(entries))
+	for _, e := range entries {
+		var d struct {
+			Digest string `json:"digest"`
+		}
+		if err := json.Unmarshal(e, &d); err != nil {
+			return nil, fmt.Errorf("parse index entry: %w", err)
+		}
+		if keep[d.Digest] {
+			kept = append(kept, e)
+		}
+	}
+	if len(kept) == len(entries) {
+		return idx.Raw, nil
+	}
+	if len(kept) == 0 {
+		return nil, fmt.Errorf("index subset is empty")
+	}
+	list, err := json.Marshal(kept)
+	if err != nil {
+		return nil, err
+	}
+	doc["manifests"] = list
+	if _, ok := doc["mediaType"]; !ok {
+		mt, _ := json.Marshal(idx.MediaType)
+		doc["mediaType"] = mt
+	}
+	return json.Marshal(doc)
 }
 
 // Select returns the entry for platform ("os/arch" or "os/arch/variant";
