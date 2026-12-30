@@ -6,15 +6,19 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 )
 
-// Manifest represents an OCI/Docker manifest
+// Manifest represents an OCI/Docker manifest.
+// MediaType is always set after a fetch: from the body, else Content-Type,
+// else OCI. Raw is the exact fetched body, so sha256(Raw) == Digest.
 type Manifest struct {
 	SchemaVersion int          `json:"schemaVersion"`
 	MediaType     string       `json:"mediaType"`
 	Config        Descriptor   `json:"config"`
 	Layers        []Descriptor `json:"layers"`
 	Digest        string       `json:"-"` // Set after fetch
-	Platform      string       `json:"-"` // Selected os/arch, set for manifest lists
-	Available     []string     `json:"-"` // Other platforms in the index
+	Raw           []byte       `json:"-"`
+	Platform      string       `json:"-"` // Selected os/arch[/variant], set for manifest lists
+	Available     []string     `json:"-"` // Runnable platforms in the index
+	Index         *Index       `json:"-"` // The index this manifest was selected from, if any
 }
 
 // Descriptor represents a content descriptor

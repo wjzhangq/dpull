@@ -124,6 +124,10 @@ func (s *Store) VerifyBlob(digest string) (bool, error) {
 	return computed == expected, nil
 }
 
+func sha256Hex(data []byte) string {
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
 // RemoveBlob removes a blob from cache
 func (s *Store) RemoveBlob(digest string) error {
 	path := s.BlobPath(digest)
