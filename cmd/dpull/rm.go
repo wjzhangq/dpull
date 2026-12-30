@@ -3,9 +3,9 @@ package main
 import (
 	"fmt"
 
-	"github.com/docker/go-units"
 	"github.com/spf13/cobra"
 	"github.com/wjzhangq/dpull/internal/store"
+	"github.com/wjzhangq/dpull/internal/taskcli"
 )
 
 var (
@@ -26,57 +26,14 @@ func init() {
 }
 
 func runRm(cmd *cobra.Command, args []string) error {
-	// Initialize store
 	st, err := store.NewStore(cacheDir)
 	if err != nil {
 		return fmt.Errorf("init store: %w", err)
 	}
-
-	var taskIDs []string
-
-	if rmAll {
-		// Remove all tasks
-		tasks, err := st.ListTasks()
-		if err != nil {
-			return fmt.Errorf("list tasks: %w", err)
-		}
-
-		if len(tasks) == 0 {
-			fmt.Println("No tasks to remove.")
-			return nil
-		}
-
-		for _, task := range tasks {
-			taskIDs = append(taskIDs, task.TaskID)
-		}
-	} else {
-		if len(args) == 0 {
-			return fmt.Errorf("task ID required (use --all to remove all tasks)")
-		}
-		taskIDs = args
-	}
-
-	// Remove each task
-	for _, taskID := range taskIDs {
-		if !st.TaskExists(taskID) {
-			fmt.Fprintf(cmd.OutOrStderr(), "warn: task not found: %s\n", taskID)
-			continue
-		}
-
-		taskState, err := store.LoadTask(st.TaskPath(taskID))
-		if err != nil {
-			fmt.Fprintf(cmd.OutOrStderr(), "warn: load task %s: %v\n", taskID, err)
-			continue
-		}
-
-		// Blobs another task still references stay in the cache.
-		freed, err := st.ReleaseTask(taskID)
-		if err != nil {
-			return fmt.Errorf("remove task %s: %w", taskID, err)
-		}
-
-		fmt.Printf("Removed task: %s (%s), freed %s\n", taskID, taskState.Canonical, units.HumanSize(float64(freed)))
-	}
-
-	return nil
+	return taskcli.Remove(st, taskcli.RemoveOptions{
+		IDs:    args,
+		All:    rmAll,
+		Stdout: cmd.OutOrStdout(),
+		Stderr: cmd.ErrOrStderr(),
+	})
 }

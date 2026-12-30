@@ -218,3 +218,15 @@ func (r Ref) Canonical(revision string) string {
 	}
 	return scheme + "://" + r.ID + "@" + revision
 }
+
+// DisplayName turns a canonical name into the form mpull accepts:
+// org/name@rev for Hugging Face and ms:org/name@rev for ModelScope.
+func DisplayName(canonical string) string {
+	if rest, ok := strings.CutPrefix(canonical, "hf://"); ok {
+		return rest
+	}
+	if rest, ok := strings.CutPrefix(canonical, "ms://"); ok {
+		return "ms:" + rest
+	}
+	return canonical
+}

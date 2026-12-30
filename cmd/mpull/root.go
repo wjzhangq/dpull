@@ -43,6 +43,8 @@ Examples:
   mpull -m huggingface meta-llama/Llama-3.1-8B-Instruct
   mpull ms:Qwen/Qwen2.5-7B-Instruct
   mpull info Qwen/Qwen2.5-7B-Instruct
+  mpull ls
+  mpull rm <task-id>
   mpull -o ./models/qwen --include '*.safetensors' --include '*.json' Qwen/Qwen2.5-7B-Instruct`,
 	Version:      version.String(),
 	SilenceUsage: true,
@@ -74,6 +76,8 @@ func init() {
 
 	rootCmd.AddCommand(infoCmd)
 	rootCmd.AddCommand(mirrorsCmd)
+	rootCmd.AddCommand(lsCmd)
+	rootCmd.AddCommand(rmCmd)
 }
 
 func effectiveProxy() string {

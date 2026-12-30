@@ -5,6 +5,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/wjzhangq/dpull/internal/store"
+	"github.com/wjzhangq/dpull/internal/taskcli"
 )
 
 var resumeCmd = &cobra.Command{
@@ -44,7 +45,7 @@ func runResume(cmd *cobra.Command, args []string) error {
 	if taskState.Mirror.Endpoint != "" {
 		fmt.Printf("Mirror: %s\n", taskState.Mirror.Endpoint)
 	}
-	fmt.Printf("Progress: %.1f%%\n\n", taskState.Progress()*100)
+	fmt.Printf("Progress: %s\n\n", taskcli.Percent(taskState))
 	printTaskLayers(taskState)
 	fmt.Println()
 

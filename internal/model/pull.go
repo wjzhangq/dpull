@@ -196,6 +196,10 @@ func loadOrCreate(st *store.Store, snap snapshot, force bool) (*store.TaskState,
 	id := taskID(snap.Endpoint.Canonical(), snap.Includes, snap.Excludes)
 	path := st.TaskPath(id)
 	fp := fingerprint(snap.Files)
+	output := snap.Output
+	if abs, err := filepath.Abs(output); err == nil {
+		output = abs
+	}
 	if !force && st.TaskExists(id) {
 		task, err := store.LoadTask(path)
 		if err != nil {
@@ -207,11 +211,22 @@ func loadOrCreate(st *store.Store, snap snapshot, force bool) (*store.TaskState,
 		if err := sameLayout(task, snap.Files); err != nil {
 			return nil, "", err
 		}
+		err = task.Mutate(path, func() {
+			task.Output = output
+			task.Includes = snap.Includes
+			task.Excludes = snap.Excludes
+		})
+		if err != nil {
+			return nil, "", err
+		}
 		return task, path, nil
 	}
-	task := store.NewTaskState(id, snap.Endpoint.Canonical(), "model")
+	task := store.NewTaskState(id, snap.Endpoint.Canonical(), store.ModelPlatform)
 	task.ManifestDigest = fp
 	task.Mirror = store.MirrorInfo{Endpoint: snap.Endpoint.Host, Path: snap.Endpoint.ID}
+	task.Output = output
+	task.Includes = snap.Includes
+	task.Excludes = snap.Excludes
 	task.TotalSize = totalSize(snap.Files)
 	task.Blobs = blobsFor(snap.Endpoint, snap.Files)
 	if err := task.Save(path); err != nil {
