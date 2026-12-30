@@ -46,6 +46,7 @@ type TaskState struct {
 	Includes       []string     `json:"includes,omitempty"`
 	Excludes       []string     `json:"excludes,omitempty"`
 	Stage          string       `json:"stage,omitempty"`
+	Push           *PushInfo    `json:"push,omitempty"`
 	Mirror         MirrorInfo   `json:"mirror"`
 	CreatedAt      time.Time    `json:"created_at"`
 	UpdatedAt      time.Time    `json:"updated_at"`
@@ -69,6 +70,16 @@ type ImageState struct {
 type MirrorInfo struct {
 	Endpoint string `json:"endpoint"`
 	Path     string `json:"path"`
+}
+
+// PushInfo is the --push target and options of the last dpull run, kept so
+// resume can finish the push. NoOutput marks a run that only pushes and
+// writes no file.
+type PushInfo struct {
+	Ref       string `json:"ref"`
+	Insecure  bool   `json:"insecure,omitempty"`
+	PlainHTTP bool   `json:"plain_http,omitempty"`
+	NoOutput  bool   `json:"no_output,omitempty"`
 }
 
 // BlobState tracks download state for a single blob.
