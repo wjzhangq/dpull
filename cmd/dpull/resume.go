@@ -45,6 +45,9 @@ func runResume(cmd *cobra.Command, args []string) error {
 	if taskState.Mirror.Endpoint != "" {
 		fmt.Printf("Mirror: %s\n", taskState.Mirror.Endpoint)
 	}
+	if pushRef != "" {
+		fmt.Printf("Push: %s\n", pushRef)
+	}
 	fmt.Printf("Progress: %s\n\n", taskcli.Percent(taskState))
 	printTaskLayers(taskState)
 	fmt.Println()
@@ -53,7 +56,7 @@ func runResume(cmd *cobra.Command, args []string) error {
 	return runPull(cmd, []string{taskState.Canonical})
 }
 
-// restoreTaskIdentity pins the resume to the task's platform and mirror.
+// restoreTaskIdentity pins the resume to the task's platform, mirror and push.
 // Recomputing the task id from the host platform would start a different download.
 func restoreTaskIdentity(taskState *store.TaskState) error {
 	if rootCmd.PersistentFlags().Changed("platform") && platform != taskState.Platform {
@@ -76,5 +79,6 @@ func restoreTaskIdentity(taskState *store.TaskState) error {
 			mirrorPath = taskState.Mirror.Path
 		}
 	}
+	restorePush(taskState.Push)
 	return nil
 }

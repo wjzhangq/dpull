@@ -95,6 +95,9 @@ func runPull(cmd *cobra.Command, args []string) error {
 		st.ReconcileTask(taskState)
 		if taskReady(st, taskState, format) {
 			fmt.Println("Download already complete")
+			if err := taskState.Mutate(taskPath, func() { taskState.Push = pushSettings() }); err != nil {
+				return fmt.Errorf("save task state: %w", err)
+			}
 			lowSpace, err := guardOutput(st, taskState, loadName(canonical), targetPlatform, format)
 			if err != nil {
 				return err
@@ -149,6 +152,7 @@ func runPull(cmd *cobra.Command, args []string) error {
 		taskState.IndexDigest = manifest.Index.Digest
 	}
 	taskState.Format = format
+	taskState.Push = pushSettings()
 
 	// Initialize blob states if needed: the union of every image's layers.
 	var blobs []store.BlobState

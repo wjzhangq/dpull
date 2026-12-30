@@ -17,6 +17,9 @@ var (
 	pushRef       string
 	pushInsecure  bool
 	pushPlainHTTP bool
+	// resumeWritesFile is set when resume restores the push of a task whose
+	// run also wrote a file, so an empty -o does not turn it push-only.
+	resumeWritesFile bool
 )
 
 func init() {
@@ -28,7 +31,30 @@ func init() {
 // pushOnly reports a pull that only pushes: no output file is written, so
 // the pull needs no disk space for an artifact.
 func pushOnly() bool {
-	return pushRef != "" && outputPath == ""
+	return pushRef != "" && outputPath == "" && !resumeWritesFile
+}
+
+// pushSettings is what the task records of this run's push, nil when the
+// run does not push.
+func pushSettings() *store.PushInfo {
+	if pushRef == "" {
+		return nil
+	}
+	return &store.PushInfo{
+		Ref:       pushRef,
+		Insecure:  pushInsecure,
+		PlainHTTP: pushPlainHTTP,
+		NoOutput:  pushOnly(),
+	}
+}
+
+// restorePush sets the push flags from the task unless --push was given.
+func restorePush(p *store.PushInfo) {
+	if p == nil || p.Ref == "" || rootCmd.Flags().Changed("push") {
+		return
+	}
+	pushRef, pushInsecure, pushPlainHTTP = p.Ref, p.Insecure, p.PlainHTTP
+	resumeWritesFile = !p.NoOutput
 }
 
 // parsePushTarget validates the push flags before anything is downloaded.

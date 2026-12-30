@@ -18,6 +18,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/validate"
 	"github.com/wjzhangq/dpull/internal/diskspace"
+	"github.com/wjzhangq/dpull/internal/store"
 )
 
 // uploadGate wraps an in-memory registry. While limit is non-negative it
@@ -221,6 +222,79 @@ func TestPushRerunAfterInterruptSkipsExistingLayers(t *testing.T) {
 	}
 	if err := validate.Image(img); err != nil {
 		t.Fatalf("validate: %v", err)
+	}
+}
+
+func TestResumeInterruptedPushOnlyPushes(t *testing.T) {
+	image, _, want := serveMultiPlatform(t)
+	target, gate := serveTarget(t)
+	work := t.TempDir()
+	t.Chdir(work)
+	cache := filepath.Join(t.TempDir(), "cache")
+	ref := target + "/proj/multi:v1"
+	t.Cleanup(func() { resumeWritesFile = false })
+
+	gate.limit.Store(1)
+	if err := pushWith(t, cache, image, "linux/amd64", false, ref); err == nil {
+		t.Fatal("push succeeded although the registry refused uploads")
+	}
+	taskID := generateTaskID(image, "linux/amd64")
+	task, err := store.LoadTask(filepath.Join(cache, "tasks", taskID+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPush := store.PushInfo{Ref: ref, PlainHTTP: true, NoOutput: true}
+	if task.Push == nil || *task.Push != wantPush {
+		t.Fatalf("task push = %+v, want %+v", task.Push, wantPush)
+	}
+
+	// A new process: none of the push flags are set.
+	pushRef, pushPlainHTTP, pushInsecure, platform = "", false, false, ""
+	gate.limit.Store(-1)
+	if err := runResume(resumeCmd, []string{taskID}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if got := headDigest(t, ref); got != want["linux/amd64"] {
+		t.Fatalf("pushed digest %s, source %s", got, want["linux/amd64"])
+	}
+	assertEmptyDir(t, work)
+	if n := cachedBlobs(t, cache); n != 0 {
+		t.Errorf("%d blobs left in the cache after the push finished", n)
+	}
+}
+
+func TestRestorePush(t *testing.T) {
+	saved := []any{pushRef, pushInsecure, pushPlainHTTP, outputPath, resumeWritesFile}
+	t.Cleanup(func() {
+		pushRef, pushInsecure, pushPlainHTTP = saved[0].(string), saved[1].(bool), saved[2].(bool)
+		outputPath, resumeWritesFile = saved[3].(string), saved[4].(bool)
+	})
+	reset := func() { pushRef, pushInsecure, pushPlainHTTP, outputPath, resumeWritesFile = "", false, false, "", false }
+
+	// A task file written before push settings were recorded resumes as before.
+	reset()
+	restorePush(nil)
+	if pushRef != "" || pushOnly() {
+		t.Fatalf("old task: pushRef = %q, pushOnly = %v", pushRef, pushOnly())
+	}
+
+	reset()
+	restorePush(&store.PushInfo{Ref: "harbor.local/p/x:1", Insecure: true, NoOutput: true})
+	if pushRef != "harbor.local/p/x:1" || !pushInsecure || pushPlainHTTP || !pushOnly() {
+		t.Fatalf("push-only task: ref %q insecure %v plain %v pushOnly %v", pushRef, pushInsecure, pushPlainHTTP, pushOnly())
+	}
+	if _, kind := outputTarget("x:1", "linux/amd64", formatDocker); kind != diskspace.OutputNone {
+		t.Fatalf("push-only task output kind = %v, want OutputNone", kind)
+	}
+
+	// The run also wrote a file with -o: resume still writes one.
+	reset()
+	restorePush(&store.PushInfo{Ref: "harbor.local/p/x:1", PlainHTTP: true})
+	if pushRef == "" || !pushPlainHTTP || pushOnly() {
+		t.Fatalf("push with -o task: ref %q plain %v pushOnly %v", pushRef, pushPlainHTTP, pushOnly())
+	}
+	if p := pushSettings(); p == nil || p.NoOutput {
+		t.Fatalf("push with -o task recorded as %+v", p)
 	}
 }
 
