@@ -99,17 +99,37 @@ func (r *RedirectResolver) SupportsRange(ctx context.Context) (bool, error) {
 	}
 }
 
+// maxHubHops bounds redirects that stay on the hub, such as huggingface.co
+// sending a small non-LFS file to its own /api/resolve-cache/ path.
+const maxHubHops = 5
+
 func (r *RedirectResolver) resolveOnce(ctx context.Context) (string, time.Time, bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.source, nil)
+	source := r.source
+	for hop := 0; ; hop++ {
+		location, expiry, direct, next, err := r.resolveFrom(ctx, source)
+		if err != nil || next == "" {
+			return location, expiry, direct, err
+		}
+		if hop >= maxHubHops {
+			return "", time.Time{}, false, fmt.Errorf("resolve file: too many redirects on %s", hostOf(source))
+		}
+		source = next
+	}
+}
+
+// resolveFrom resolves one hop. next is set when the hub redirected to
+// another path on its own host, which is resolved again.
+func (r *RedirectResolver) resolveFrom(ctx context.Context, source string) (location string, expiry time.Time, direct bool, next string, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
-		return "", time.Time{}, false, err
+		return "", time.Time{}, false, "", err
 	}
 	req.Header.Set("Range", "bytes=0-0")
 	req.Header.Set("Accept", "*/*")
 	setAuth(req, r.token)
 	resp, err := r.resolve.Do(req)
 	if err != nil {
-		return "", time.Time{}, false, fmt.Errorf("resolve file URL: %w", err)
+		return "", time.Time{}, false, "", fmt.Errorf("resolve file URL: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -117,36 +137,42 @@ func (r *RedirectResolver) resolveOnce(ctx context.Context) (string, time.Time, 
 	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
 		location, err := redirectLocation(resp)
 		if err != nil {
-			return "", time.Time{}, false, err
+			return "", time.Time{}, false, "", err
 		}
 		if hubHost(location) {
-			return "", time.Time{}, false, &StatusError{
-				Op:   "resolve file",
-				Code: resp.StatusCode,
-				Body: "redirect to " + location,
+			// A mirror that redirects to the official hub is a failure, not
+			// a source: following it would hide the mirror being down.
+			if !strings.EqualFold(hostOf(location), hostOf(source)) {
+				return "", time.Time{}, false, "", &StatusError{
+					Op:   "resolve file",
+					Code: resp.StatusCode,
+					Body: "redirect to " + location,
+				}
 			}
+			return "", time.Time{}, false, location, nil
 		}
 		expiry := parseExpiry(location, time.Now())
 		if expiry.IsZero() {
 			expiry = time.Now().Add(5 * time.Minute)
 		}
-		return location, expiry, false, nil
+		return location, expiry, false, "", nil
 	case http.StatusOK, http.StatusPartialContent:
 		if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json") {
-			return r.readJSONURL(ctx)
+			location, expiry, direct, err := r.readJSONURL(ctx, source)
+			return location, expiry, direct, "", err
 		}
-		return r.source, time.Now().Add(time.Minute), true, nil
+		return source, time.Now().Add(time.Minute), true, "", nil
 	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusBadRequest:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return "", time.Time{}, false, &StatusError{Op: "resolve file", Code: resp.StatusCode, Body: trimBody(body)}
+		return "", time.Time{}, false, "", &StatusError{Op: "resolve file", Code: resp.StatusCode, Body: trimBody(body)}
 	default:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return "", time.Time{}, false, fmt.Errorf("resolve file: %d %s", resp.StatusCode, trimBody(body))
+		return "", time.Time{}, false, "", fmt.Errorf("resolve file: %d %s", resp.StatusCode, trimBody(body))
 	}
 }
 
-func (r *RedirectResolver) readJSONURL(ctx context.Context) (string, time.Time, bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.source, nil)
+func (r *RedirectResolver) readJSONURL(ctx context.Context, source string) (string, time.Time, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
 		return "", time.Time{}, false, err
 	}

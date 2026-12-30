@@ -36,7 +36,11 @@ func NewBlobURLResolver(client *Client, r *ref.Reference, digest string) *BlobUR
 }
 
 // Get returns a valid blob download URL, refreshing if expired.
-// The registry is queried with HEAD so a direct 200 cannot pull the blob body.
+//
+// The registry is queried with a one-byte ranged GET, not HEAD: Docker Hub
+// answers HEAD with 200 but GET with a redirect to its CDN, and public.ecr.aws
+// rejects HEAD on blobs with 401. The range keeps a direct 200 or 206 from
+// pulling the blob body.
 func (r *BlobURLResolver) Get(ctx context.Context) (string, error) {
 	r.mu.Lock()
 	if r.cached != "" && time.Now().Before(r.expireAt.Add(-60*time.Second)) {
@@ -52,28 +56,35 @@ func (r *BlobURLResolver) Get(ctx context.Context) (string, error) {
 	}
 
 	blobURL := authedClient.buildURL(r.ref.Registry, fmt.Sprintf("/v2/%s/blobs/%s", r.ref.Repo(), r.digest))
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, blobURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, blobURL, nil)
 	if err != nil {
 		return "", fmt.Errorf("create blob request: %w", err)
 	}
+	req.Header.Set("Range", "bytes=0-0")
+	if err := authedClient.setAuth(req); err != nil {
+		return "", err
+	}
 
-	resp, err := authedClient.do(req)
+	resp, err := authedClient.resolveHTTPClient().Do(req)
 	if err != nil {
 		return "", fmt.Errorf("fetch blob URL: %w", err)
 	}
 	defer resp.Body.Close()
 
 	switch resp.StatusCode {
-	case http.StatusTemporaryRedirect, http.StatusFound, http.StatusMovedPermanently:
-		location := resp.Header.Get("Location")
-		if location == "" {
-			return "", fmt.Errorf("redirect without Location header")
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		location, err := redirectLocation(resp)
+		if err != nil {
+			return "", err
 		}
 		expiry := parsePresignExpiry(location, time.Now())
 		if expiry.IsZero() {
 			expiry = time.Now().Add(5 * time.Minute)
 		}
-		r.store(location, expiry, false, authedClient)
+		// A redirect within the registry still needs the registry credential.
+		sameHost := resp.Request.URL.Host == hostOf(location)
+		r.store(location, expiry, sameHost, authedClient)
 		return location, nil
 	case http.StatusOK, http.StatusPartialContent:
 		// Blob is served by the registry itself. Re-resolve often: the bearer
@@ -83,6 +94,27 @@ func (r *BlobURLResolver) Get(ctx context.Context) (string, error) {
 	default:
 		return "", fmt.Errorf("unexpected blob response: %d", resp.StatusCode)
 	}
+}
+
+// redirectLocation resolves a relative Location against the request URL.
+func redirectLocation(resp *http.Response) (string, error) {
+	raw := resp.Header.Get("Location")
+	if raw == "" {
+		return "", fmt.Errorf("redirect without Location header")
+	}
+	loc, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("redirect location: %w", err)
+	}
+	return resp.Request.URL.ResolveReference(loc).String(), nil
+}
+
+func hostOf(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return u.Host
 }
 
 func (r *BlobURLResolver) store(location string, expiry time.Time, direct bool, authed *Client) {
