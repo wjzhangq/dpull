@@ -75,8 +75,8 @@ func (s platformSelection) first() string {
 }
 
 // effectiveFormat validates --format. A multi-platform pull cannot be a
-// docker-archive, so it switches to oci with a notice.
-func effectiveFormat(format string, sel platformSelection) (string, error) {
+// docker-archive, so it switches to oci, with a notice when announce is set.
+func effectiveFormat(format string, sel platformSelection, announce bool) (string, error) {
 	switch format {
 	case formatDocker, formatOCI:
 	case "":
@@ -85,7 +85,9 @@ func effectiveFormat(format string, sel platformSelection) (string, error) {
 		return "", fmt.Errorf("unknown --format %q (use docker or oci)", format)
 	}
 	if format == formatDocker && sel.multi() {
-		fmt.Println("Note: docker-archive holds a single platform; switching to --format oci for a multi-platform pull")
+		if announce {
+			fmt.Println("Note: docker-archive holds a single platform; switching to --format oci for a multi-platform pull")
+		}
 		format = formatOCI
 	}
 	return format, nil
@@ -212,9 +214,10 @@ func imagesMatchTask(t *store.TaskState, images []*registry.Manifest) bool {
 	return true
 }
 
-// taskReady reports whether every blob the output needs is cached, so the
-// output can be written without contacting the registry.
+// taskReady reports whether every blob the output and the push need is
+// cached, so they can run without contacting the source registry.
 func taskReady(st *store.Store, t *store.TaskState, format string) bool {
+	needManifests := format == formatOCI || pushRef != ""
 	if !t.Done() || len(t.Images) == 0 {
 		return false
 	}
@@ -222,11 +225,11 @@ func taskReady(st *store.Store, t *store.TaskState, format string) bool {
 		if !st.BlobExists(img.ConfigDigest) {
 			return false
 		}
-		if format == formatOCI && !st.BlobExists(img.ManifestDigest) {
+		if needManifests && !st.BlobExists(img.ManifestDigest) {
 			return false
 		}
 	}
-	if format == formatOCI && len(t.Images) > 1 && !st.BlobExists(t.IndexDigest) {
+	if needManifests && len(t.Images) > 1 && !st.BlobExists(t.IndexDigest) {
 		return false
 	}
 	return true

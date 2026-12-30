@@ -53,6 +53,9 @@ Examples:
   # Two platforms in one oci-archive tar
   dpull --platform linux/amd64,linux/arm64 -o nginx.tar nginx:1.27
 
+  # Push to a private Harbor instead of writing a tar (digest unchanged)
+  dpull --push harbor.local/proj/nginx:1.27 --push-insecure nginx:1.27
+
   # Multi-connection download
   dpull -x 16 -j 5 docker.io/lmsysorg/sglang:v0.5.15`,
 	Version: version.String(),
