@@ -283,3 +283,36 @@ func TestPutBlobRejectsWrongDigest(t *testing.T) {
 		t.Fatal("mismatched content was cached")
 	}
 }
+
+func TestEvictFinishedTaskWhoseTotalIncludesConfig(t *testing.T) {
+	st := newTestStore(t)
+	layer := putTestBlob(t, st, "layer of finished pull")
+	cfg := putTestBlob(t, st, "config of finished pull")
+	task := saveImageTask(t, st, "pulled", "", cfg, []string{layer}, true)
+	task.TotalSize += st.BlobSize(cfg)
+	if err := task.Save(st.TaskPath("pulled")); err != nil {
+		t.Fatal(err)
+	}
+
+	freed, err := st.Evict(1<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if freed == 0 || st.BlobExists(layer) {
+		t.Fatalf("freed %d; a finished task's layer must be evictable", freed)
+	}
+}
+
+func TestEvictKeepsAssemblingTask(t *testing.T) {
+	st := newTestStore(t)
+	layer := putTestBlob(t, st, "layer being written to a tar")
+	task := saveImageTask(t, st, "assembling", "", "", []string{layer}, true)
+	task.Stage = StageAssembling
+	if err := task.Save(st.TaskPath("assembling")); err != nil {
+		t.Fatal(err)
+	}
+
+	if freed, err := st.Evict(1<<20, nil); err != nil || freed != 0 || !st.BlobExists(layer) {
+		t.Fatalf("freed=%d err=%v; an assembling task's blobs must stay", freed, err)
+	}
+}

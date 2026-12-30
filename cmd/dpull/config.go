@@ -65,7 +65,7 @@ defaults:
 # Cache settings
 cache:
   dir: ~/.dpull/cache       # Cache directory
-  max_size: "100G"          # Max cache size (not enforced yet)
+  max_size: "100G"          # Evict least recently used blobs above this size
   keep_after_success: false # Keep blobs after successful tar creation
 
 # Network settings

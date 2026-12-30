@@ -29,6 +29,20 @@ func AssembleTar(
 	canonical string,
 	destPath string,
 ) error {
+	return AssembleTarFunc(manifest, configPath, layerPaths, canonical, destPath, nil)
+}
+
+// AssembleTarFunc is AssembleTar that calls afterLayer, when set, once
+// layer i has been copied into the tar. Low-space mode uses it to delete
+// each cached blob as soon as the tar holds it.
+func AssembleTarFunc(
+	manifest *registry.Manifest,
+	configPath string,
+	layerPaths []string,
+	canonical string,
+	destPath string,
+	afterLayer func(i int) error,
+) error {
 	if len(layerPaths) != len(manifest.Layers) {
 		return fmt.Errorf("layer count mismatch: manifest has %d, got %d paths",
 			len(manifest.Layers), len(layerPaths))
@@ -85,9 +99,17 @@ func AssembleTar(
 		if err := writeTarFile(tw, layerNames[i], layerPath); err != nil {
 			return fmt.Errorf("write layer %d: %w", i, err)
 		}
+		if afterLayer != nil {
+			if err := afterLayer(i); err != nil {
+				return err
+			}
+		}
 	}
 
-	return nil
+	if err := tw.Close(); err != nil {
+		return fmt.Errorf("finish tar: %w", err)
+	}
+	return f.Close()
 }
 
 // layerFileName generates a tar entry name for a layer.

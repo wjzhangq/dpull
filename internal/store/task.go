@@ -16,6 +16,11 @@ const TaskVersion = 2
 // order, and may repeat a digest; it has no Images.
 const ModelPlatform = "model"
 
+// StageAssembling marks a task whose tar is being written in low-space
+// mode, deleting each blob once the tar holds it. A blob deleted that way
+// is pending again, so a failed run downloads it again on retry.
+const StageAssembling = "assembling"
+
 // TaskState represents the persistent state of a download task.
 // Save and Mutate serialize writers so concurrent piece updates cannot
 // persist a stale bitfield.
@@ -37,6 +42,7 @@ type TaskState struct {
 	Output         string       `json:"output,omitempty"`
 	Includes       []string     `json:"includes,omitempty"`
 	Excludes       []string     `json:"excludes,omitempty"`
+	Stage          string       `json:"stage,omitempty"`
 	Mirror         MirrorInfo   `json:"mirror"`
 	CreatedAt      time.Time    `json:"created_at"`
 	UpdatedAt      time.Time    `json:"updated_at"`
@@ -278,6 +284,21 @@ func (b BlobState) BytesDownloaded() int64 {
 		return 0
 	}
 	return CoveredBytes(bf, b.PieceSize, b.Size)
+}
+
+// Done reports whether every blob of the task is downloaded. Progress
+// cannot say this for image tasks: TotalSize includes the config blob,
+// which Blobs does not track.
+func (t *TaskState) Done() bool {
+	if len(t.Blobs) == 0 {
+		return false
+	}
+	for _, b := range t.Blobs {
+		if b.State != "complete" {
+			return false
+		}
+	}
+	return true
 }
 
 // Progress returns download progress as a fraction [0, 1]

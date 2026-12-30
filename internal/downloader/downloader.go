@@ -151,7 +151,7 @@ func applyCommit(commit func(func()) error, fn func()) error {
 		fn()
 		return nil
 	}
-	return commit(fn)
+	return noSpace("the task state", commit(fn))
 }
 
 func (d *Downloader) downloadMultiConnection(

@@ -107,7 +107,7 @@ func (s *Store) ReleaseTask(taskID string) (int64, error) {
 
 // Evict deletes least recently modified cache files until at least need
 // bytes are freed or nothing evictable is left. Blobs referenced by an
-// unfinished task, and digests in protect, are never evicted. Evicting a
+// unfinished or assembling task, and digests in protect, are never evicted. Evicting a
 // layer of a finished task marks it pending again so a later run
 // re-downloads it. It returns the bytes freed.
 func (s *Store) Evict(need int64, protect []string) (int64, error) {
@@ -124,7 +124,7 @@ func (s *Store) Evict(need int64, protect []string) (int64, error) {
 	}
 	var finished []*TaskState
 	for _, t := range tasks {
-		if t.Progress() < 1 {
+		if !t.Done() || t.Stage == StageAssembling {
 			for _, d := range t.BlobDigests() {
 				keep[d] = true
 			}

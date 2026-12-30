@@ -25,6 +25,8 @@ var (
 	progressMode   string
 	force          bool
 	checkIntegrity bool
+	noSpaceCheck   bool
+	cacheMaxSize   string
 )
 
 var rootCmd = &cobra.Command{
@@ -67,6 +69,8 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&progressMode, "progress", "bar", "progress mode: bar, plain, json, none")
 	rootCmd.PersistentFlags().BoolVar(&force, "force", false, "restart even when the saved task no longer matches")
 	rootCmd.PersistentFlags().BoolVar(&checkIntegrity, "check-integrity", true, "verify sha256 when the hub provides one")
+	rootCmd.PersistentFlags().BoolVar(&noSpaceCheck, "no-space-check", false, "skip the free disk space check before downloading")
+	rootCmd.PersistentFlags().StringVar(&cacheMaxSize, "cache-max-size", "", "evict least recently used cache to stay under this size, e.g. 100G (default: no limit)")
 
 	rootCmd.AddCommand(infoCmd)
 	rootCmd.AddCommand(mirrorsCmd)
